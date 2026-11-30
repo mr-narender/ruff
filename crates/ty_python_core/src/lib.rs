@@ -612,7 +612,7 @@ impl<'db> SemanticIndex<'db> {
         })
     }
 
-    /// Return `true` if `expression` is an outermost "boolean test".
+    /// Return `true` if `expression` is an outermost "boolean test" in a file checked for diagnostics.
     ///
     /// A boolean test is an expression that Python tests for truthiness, such as an `if`
     /// condition or the operand of a `not` expression. ty's `redundant-condition` and
@@ -1632,7 +1632,10 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
             for statement in &function.body {
                 reference.record_range_reachability(statement.range(), guarded);
             }
-            assert_eq!(index.use_def_map(scope), &reference.finish());
+            assert_eq!(
+                index.use_def_map(scope),
+                &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
+            );
         }
     }
 
@@ -1671,7 +1674,10 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
                     );
                 }
             }
-            assert_eq!(use_def, &reference.finish());
+            assert_eq!(
+                use_def,
+                &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
+            );
             for parameter in &function.parameters {
                 let definition = index.expect_single_definition(parameter);
                 let symbol = table.symbol_id(parameter.name()).unwrap();

@@ -628,6 +628,59 @@ fn loop_variable_types_are_independent_of_file_order() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reading an attribute through an alias for `self` can make the inferred property
+/// type depend on which side of a circular import is checked first.
+#[test]
+fn aliased_receiver_type_is_independent_of_file_order() -> anyhow::Result<()> {
+    for order in [["src/c.py", "src/a.py"], ["src/a.py", "src/c.py"]] {
+        let mut db = TestDbBuilder::new()
+            .with_python_version(PythonVersion::PY314)
+            .build()?;
+        db.write_dedented(
+            "src/a.py",
+            "
+            from typing import TYPE_CHECKING, assert_type
+            from c import C
+
+            class A[T](C[T]): pass
+
+            if TYPE_CHECKING:
+                x: A[str] = A[str]()
+                assert_type(x.two, A[str])
+            ",
+        )?;
+        db.write_dedented(
+            "src/c.py",
+            "
+            from __future__ import annotations
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                from a import A
+
+            class C[T]:
+                def set_v(self, arg: A[T]) -> None:
+                    self.v = arg
+
+                @property
+                def two(self) -> A[T]:
+                    return self.one
+
+                @property
+                def one(self) -> A[T]:
+                    me = self
+                    return me.v
+            ",
+        )?;
+
+        for file in order {
+            assert_file_diagnostics(&db, file, &[]);
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn loop_predicate_tracks_changes_to_bool_method() -> anyhow::Result<()> {
     let mut db = setup_db();
@@ -1555,6 +1608,34 @@ fn overload_signatures_track_imported_annotations() -> anyhow::Result<()> {
 }
 
 #[test]
+fn parameter_lookup_does_not_infer_unrelated_definitions() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        "
+        unrelated = 42
+        def f(x: int = 1): y = x
+        ",
+    )?;
+    let file = system_path_to_file(&db, "/src/main.py")?;
+    db.clear_salsa_events();
+    let place = get_symbol(&db, "/src/main.py", &["f"], "x");
+    let ty = place.expect_type();
+    assert_eq!(
+        ty.display(&db, &db.program_environment()).to_string(),
+        "int"
+    );
+    let events = db.take_salsa_events();
+    assert_function_query_was_not_run(
+        &db,
+        infer_definition_types,
+        first_public_binding(&db, file, "unrelated"),
+        &events,
+    );
+    Ok(())
+}
+
+#[test]
 fn function_inference_regions_are_disjoint() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_dedented(
@@ -1811,6 +1892,29 @@ fn collection_type_follows_edits_to_its_receiver() -> anyhow::Result<()> {
             format!("from typing_extensions import reveal_type\ndef consume(x: list[int]): ...\nitems = []\n{statement}\nreveal_type(items)"),
         )?;
         assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn comparison_follows_changes_to_the_reflected_method() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file(
+        "/src/main.py",
+        "\
+from typing_extensions import reveal_type
+from source import Value
+
+def compare(value: Value):
+    reveal_type(0 < value)
+",
+    )?;
+    for result in ["bool", "str", "bool"] {
+        db.write_file(
+            "/src/source.pyi",
+            format!("class Value:\n    def __gt__(self, other: int) -> {result}: ..."),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", result);
     }
     Ok(())
 }
