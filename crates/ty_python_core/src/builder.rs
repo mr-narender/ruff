@@ -69,7 +69,7 @@ use crate::unpack::{Unpack, UnpackKind, UnpackPosition, UnpackValue};
 use crate::use_def::{
     BindingKind, EnclosingSnapshotKey, FlowSnapshot, FutureDefinitions, ImportedQualifierAction,
     LiveBinding, LiveBindingStatus, PreviousDefinitions, ScopedDefinitionId,
-    ScopedEnclosingSnapshotId, StubParameter, UseDefMapBuilder, UseDefMapInterner,
+    ScopedEnclosingSnapshotId, StubParameter, UseDefMapBuilder, UseDefMaps,
 };
 use crate::{
     AncestorsIter, EvaluationMode, LoopHeader, LoopHeaderId, NarrowingAliasPredicate,
@@ -289,8 +289,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     scope_ids_by_scope: IndexVec<FileScopeId, ScopeId<'db>>,
     place_tables: IndexVec<FileScopeId, PlaceTableBuilder>,
     ast_ids: AstIdsBuilder<'db>,
-    // Box to avoid copying large builders when this index grows.
-    use_def_maps: IndexVec<FileScopeId, Box<UseDefMapBuilder<'db>>>,
+    use_def_maps: UseDefMaps<'db>,
     scopes_by_node: FxHashMap<NodeWithScopeKey, FileScopeId>,
     expressions_by_node: FxHashMap<ExpressionNodeKey, Expression<'db>>,
     unpacks_by_target: FxHashMap<ExpressionNodeKey, Unpack<'db>>,
@@ -354,7 +353,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             place_tables: IndexVec::new(),
             ast_ids: AstIdsBuilder::with_node_count(module_ref.node_count()),
             scope_ids_by_scope: IndexVec::new(),
-            use_def_maps: IndexVec::new(),
+            use_def_maps: UseDefMaps::default(),
 
             scopes_by_node: FxHashMap::default(),
             expressions_by_node: FxHashMap::default(),
@@ -527,8 +526,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let file_scope_id = self.scopes.push(scope);
         self.place_tables.push(PlaceTableBuilder::default());
-        self.use_def_maps
-            .push(Box::new(UseDefMapBuilder::new(scope_kind)));
+        self.use_def_maps.push(scope_kind);
 
         let scope_id = ScopeId::new(self.db, self.file, file_scope_id);
 
@@ -887,7 +885,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let ScopeInfo {
             file_scope_id: popped_scope_id,
             narrowing_aliases,
-            mut nested_global_or_nonlocal_declarations,
+            nested_global_or_nonlocal_declarations,
             this_scope_global_or_nonlocal_declarations,
             pending_captures,
             ..
@@ -919,6 +917,31 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }
         }
 
+        // Resolving nested declarations can still remove bindings from the class namespace,
+        // so do it before we finish the use-def map.
+        let nested_declarations = self.finish_nested_declarations(
+            popped_scope_id,
+            nested_global_or_nonlocal_declarations,
+            &this_scope_global_or_nonlocal_declarations,
+        );
+
+        // A comprehension that forwards a walrus records its own declaration.
+        // Its parent reads the live binding status after this scope is popped.
+        let has_walrus = popped_scope_kind == ScopeKind::Comprehension
+            && !this_scope_global_or_nonlocal_declarations.is_empty();
+        self.use_def_maps.pop(popped_scope_id, has_walrus);
+        nested_declarations
+    }
+
+    /// Resolve nested `nonlocal` declarations and pass the remaining declarations to the parent.
+    fn finish_nested_declarations(
+        &mut self,
+        popped_scope_id: FileScopeId,
+        mut nested_global_or_nonlocal_declarations: NestedGlobalOrNonlocalDeclarations,
+        this_scope_global_or_nonlocal_declarations: &FxHashMap<Name, TextRange>,
+    ) -> NestedGlobalOrNonlocalDeclarations {
+        let popped_scope_kind = self.scopes[popped_scope_id].kind();
+
         // If we've popped the module scope, there is no enclosing scope that needs our nested
         // bindings. Short-circuit here and return an empty map.
         if popped_scope_kind.is_module() {
@@ -939,7 +962,16 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         //    `nonlocal` declarations (legally or illegally) from further nested scopes.
         // 2. See whether it contributes any nested `global` or `nonlocal` declarations to the
         //    enclosing scope.
-        for symbol in self.place_tables[popped_scope_id].symbols() {
+        for (index, symbol) in self.place_tables[popped_scope_id].symbols().enumerate() {
+            // Nested writes can affect reads in the class body, but they target an outer
+            // scope and must be excluded from the completed class namespace.
+            if popped_scope_kind.is_class()
+                && nested_global_or_nonlocal_declarations.contains_key(symbol.name())
+            {
+                self.use_def_maps[popped_scope_id]
+                    .remove_nested_class_bindings(ScopedSymbolId::from_usize(index));
+            }
+
             // Filter out any nested `nonlocal` declaration that resolve in the popped scope.
             // Typically these resolve to a defined (bound or declared) symbol, but they can also
             // resolve (illegally) to an unbound `global` declaration. Remove any resolved
@@ -3382,7 +3414,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 .collect(),
         );
 
-        let mut use_def_map_interner = UseDefMapInterner::default();
         let mut interned_place_tables: FxHashMap<u64, SmallVec<[Arc<PlaceTable>; 1]>> =
             FxHashMap::default();
         let place_tables = self
@@ -3422,11 +3453,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             scope_ids_by_scope: self.scope_ids_by_scope.into(),
             ast_ids,
             scopes_by_node: self.scopes_by_node,
-            use_def_maps: self
-                .use_def_maps
-                .into_iter()
-                .map(|builder| use_def_map_interner.finish(builder))
-                .collect(),
+            use_def_maps: self.use_def_maps.finish(),
             enclosing_lambda_statements: FrozenMap::from(self.enclosing_lambda_statements),
             collections_by_use: FrozenMap::from(self.collections_by_use),
             uses_by_collection,

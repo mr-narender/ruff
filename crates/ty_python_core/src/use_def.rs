@@ -821,6 +821,13 @@ enum DefinitionEntry<'db> {
 }
 
 impl<'db> DefinitionEntry<'db> {
+    fn binding_kind(self) -> BindingKind {
+        match self {
+            Self::Unused(_, kind) | Self::Used(_, kind) => kind,
+            Self::DeclarationPart(_) | Self::Undefined | Self::Deleted => BindingKind::Default,
+        }
+    }
+
     fn state(self) -> DefinitionState<'db> {
         match self {
             Self::DeclarationPart(definition)
@@ -1053,14 +1060,93 @@ impl StubParameterLayout {
     }
 }
 
+/// Sibling leaf scopes share one inline builder slot. A scope moves to the heap
+/// when we enter its first child or need its builder after leaving the scope.
+#[derive(Default)]
+pub(super) struct UseDefMaps<'db> {
+    scopes: IndexVec<FileScopeId, ScopeMap<'db>>,
+    leaf: Option<UseDefMapBuilder<'db>>,
+    interner: UseDefMapInterner,
+}
+
+enum ScopeMap<'db> {
+    Leaf,
+    Building(Box<UseDefMapBuilder<'db>>),
+    Finished(Arc<UseDefMap<'db>>),
+}
+
+impl<'db> UseDefMaps<'db> {
+    pub(super) fn push(&mut self, kind: ScopeKind) {
+        if let Some(parent) = self.leaf.take() {
+            let scope = self.scopes.last_mut().expect("expected a parent scope");
+            debug_assert!(matches!(scope, ScopeMap::Leaf));
+            *scope = ScopeMap::Building(Box::new(parent));
+        }
+        self.scopes.push(ScopeMap::Leaf);
+        self.leaf = Some(UseDefMapBuilder::new(kind));
+    }
+
+    pub(super) fn pop(&mut self, scope: FileScopeId, has_walrus: bool) {
+        let slot = &mut self.scopes[scope];
+        *slot = match std::mem::replace(slot, ScopeMap::Leaf) {
+            ScopeMap::Leaf => {
+                let builder = self.leaf.take().expect("expected a leaf scope");
+                if has_walrus {
+                    ScopeMap::Building(Box::new(builder))
+                } else {
+                    ScopeMap::Finished(self.interner.finish(builder))
+                }
+            }
+            // Only parents own snapshots. A later assignment in an ancestor can update them.
+            ScopeMap::Building(builder)
+                if has_walrus || !builder.enclosing_snapshots.is_empty() =>
+            {
+                ScopeMap::Building(builder)
+            }
+            ScopeMap::Building(builder) => ScopeMap::Finished(self.interner.finish(*builder)),
+            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+        };
+    }
+
+    pub(super) fn finish(mut self) -> FrozenIndexVec<FileScopeId, Arc<UseDefMap<'db>>> {
+        self.scopes
+            .into_iter()
+            .map(|scope| match scope {
+                ScopeMap::Leaf => unreachable!("all scopes have been popped"),
+                ScopeMap::Building(builder) => self.interner.finish(*builder),
+                ScopeMap::Finished(map) => map,
+            })
+            .collect()
+    }
+}
+
+impl<'db> std::ops::Index<FileScopeId> for UseDefMaps<'db> {
+    type Output = UseDefMapBuilder<'db>;
+
+    fn index(&self, scope: FileScopeId) -> &Self::Output {
+        match &self.scopes[scope] {
+            ScopeMap::Leaf => self.leaf.as_ref().expect("expected a leaf scope"),
+            ScopeMap::Building(builder) => builder,
+            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+        }
+    }
+}
+
+impl std::ops::IndexMut<FileScopeId> for UseDefMaps<'_> {
+    fn index_mut(&mut self, scope: FileScopeId) -> &mut Self::Output {
+        match &mut self.scopes[scope] {
+            ScopeMap::Leaf => self.leaf.as_mut().expect("expected a leaf scope"),
+            ScopeMap::Building(builder) => builder,
+            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+        }
+    }
+}
+
 impl UseDefMapInterner {
     /// Reuses the layout of an earlier stub in this file when the same parameter positions
     /// have annotations. The first occurrence and signatures with duplicate names build
     /// their binding and declaration tables from the individual parameters.
-    pub(super) fn finish<'db>(
-        &mut self,
-        mut builder: Box<UseDefMapBuilder<'db>>,
-    ) -> Arc<UseDefMap<'db>> {
+    fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Arc<UseDefMap<'db>> {
         let Some(parameters) = builder.stub_parameters.take() else {
             return Arc::new(builder.finish(self));
         };
@@ -1742,10 +1828,7 @@ impl<'map, 'db> Iterator for BindingWithConstraintsIterator<'map, 'db> {
             let entry = self.all_definitions.get(live_binding.binding());
             BindingWithConstraints {
                 binding: entry.state(),
-                kind: match entry {
-                    DefinitionEntry::Unused(_, kind) | DefinitionEntry::Used(_, kind) => kind,
-                    _ => BindingKind::Default,
-                },
+                kind: entry.binding_kind(),
                 binding_order: live_binding.binding(),
                 narrowing_constraint: NarrowingEvaluator {
                     constraint: live_binding.narrowing_constraint(),
@@ -2723,6 +2806,14 @@ impl<'db> UseDefMapBuilder<'db> {
 
     pub(super) fn definition(&self, def_id: ScopedDefinitionId) -> DefinitionState<'db> {
         self.all_definitions[def_id].state()
+    }
+
+    /// Remove nested writes from the final class namespace while preserving snapshots of reads.
+    pub(super) fn remove_nested_class_bindings(&mut self, symbol: ScopedSymbolId) {
+        debug_assert!(self.is_class_scope);
+        Rc::make_mut(&mut self.symbol_states[symbol].state).retain_bindings(|id| {
+            self.all_definitions[id].binding_kind() != BindingKind::NestedBindings
+        });
     }
 
     pub(super) fn mark_unreachable(&mut self) {
@@ -3747,7 +3838,7 @@ impl<'db> UseDefMapBuilder<'db> {
         }
     }
 
-    pub(super) fn finish(mut self: Box<Self>, interner: &mut UseDefMapInterner) -> UseDefMap<'db> {
+    pub(super) fn finish(mut self, interner: &mut UseDefMapInterner) -> UseDefMap<'db> {
         let reachability = ScopeReachability::new(self.range_reachability, self.reachability);
         let pending = self.pending_reachability.current;
         for state in self
