@@ -10,7 +10,7 @@ use ruff_db::diagnostic::{Annotation, Span, SubDiagnostic, SubDiagnosticSeverity
 use ruff_db::files::File;
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_db::source::source_text;
-use ruff_diagnostics::{Edit, Fix};
+use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::is_dotted_name;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{
@@ -77,8 +77,8 @@ use crate::types::diagnostic::{
     MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
     MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NOT_CALLABLE, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT,
-    UNSOUND_YIELD, UNSUPPORTED_OPERATOR, YieldKind, autofix_with_notimplementederror,
-    hint_if_stdlib_attribute_exists_on_other_versions,
+    UNSOUND_YIELD, UNSUPPORTED_OPERATOR, YieldKind, add_mismatched_name_fix,
+    autofix_with_notimplementederror, hint_if_stdlib_attribute_exists_on_other_versions,
     report_attempted_instantiation_of_abstract_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_call_to_abstract_method,
     report_cannot_pop_required_field_on_typed_dict, report_dynamic_function_decorator_return,
@@ -95,6 +95,7 @@ use crate::types::diagnostic::{
     report_unsupported_comparison,
 };
 use crate::types::dict::dict_literal_key_value_types;
+use crate::types::display::scope_name_components;
 use crate::types::enums::{enum_ignored_names, is_enum_class_by_inheritance};
 use crate::types::function::{
     FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral, report_revealed_type,
@@ -717,10 +718,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn reachability_cache(&self) -> &ReachabilityEvaluationCache<'db> {
         self.reachability_cache
             .get_or_init(|| {
+                let db = self.db();
                 let scope = self.scope();
                 let reachability_constraints = self
                     .index
-                    .use_def_map(scope.file_scope_id(self.db()))
+                    .use_def_map(db, scope.file_scope_id(db))
                     .reachability_constraints();
                 Rc::new(ReachabilityEvaluationCache::new(
                     scope,
@@ -1736,7 +1738,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let file_scope_id = binding.file_scope(db);
         let place_table = self.index.place_table(file_scope_id);
-        let use_def = self.index.use_def_map(file_scope_id);
+        let use_def = self.index.use_def_map(db, file_scope_id);
         let place_id = binding.place(db);
         let place = place_table.place(place_id);
         let env = self.program_environment();
@@ -1751,7 +1753,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let declared = if let Some((scope, symbol)) = owner {
             let mut declared = resolve(
                 self.index
-                    .use_def_map(scope)
+                    .use_def_map(db, scope)
                     .end_of_scope_declaration_sources(symbol.into()),
             );
             if !is_import && let Some(local) = use_def.declaration_sources_at_binding(binding) {
@@ -1978,7 +1980,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.declarations.insert(declaration, ty);
             return;
         };
-        let use_def = self.index.use_def_map(declaration.file_scope(self.db()));
+        let use_def = self.index.use_def_map(db, declaration.file_scope(db));
         let prior_bindings = use_def.bindings_at_definition(declaration);
         let env = self.program_environment();
         // unbound_ty is Never because for this check we don't care about unbound
@@ -2827,9 +2829,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
 
         let loop_header = loop_header_reachability(self.db(), definition);
-        let use_def = self
-            .index
-            .use_def_map(self.scope().file_scope_id(self.db()));
+        let use_def = self.index.use_def_map(db, self.scope().file_scope_id(db));
 
         // Loop-header types are an approximation point for loop fixpoint analysis. Inferring the
         // exact union of every visible loop-back binding can recursively force inference of large
@@ -2867,12 +2867,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let scope_id = definition.file_scope(db);
         let mut binding_sources = nested_bindings_kind
-            .visible_binding_sources(self.index, scope_id)
+            .visible_binding_sources(db, self.index, scope_id)
             .peekable();
         if binding_sources.peek().is_some()
             && self
                 .index
-                .use_def_map(scope_id)
+                .use_def_map(db, scope_id)
                 .reachability_constraints()
                 .used_interiors()
                 .len()
@@ -3980,8 +3980,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &arguments.args[0],
                 "NewType",
                 target_name,
-                name,
-                name_param_ty,
+                name.ok_or(name_param_ty),
+                Some(Applicability::Safe),
             );
         }
 
@@ -4042,7 +4042,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             repr_arg = Some(&keyword.value);
         }
 
-        let ast::Expr::StringLiteral(name_arg) = name_arg else {
+        let ast::Expr::StringLiteral(name_literal) = name_arg else {
             return None;
         };
 
@@ -4052,9 +4052,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
 
-        let name = name_arg.value.to_str();
+        let sentinel = Type::KnownInstance(KnownInstanceType::Sentinel(SentinelInstance::new(
+            self.db(),
+            target_name,
+            definition,
+        )));
+        if !self.context.is_lint_enabled(&MISMATCHED_SENTINEL_NAME) {
+            return Some(sentinel);
+        }
 
-        if !self.sentinel_name_matches_target(name, target_name)
+        let name = name_literal.value.to_str();
+        let expected_name = self.expected_sentinel_name(name, target_name);
+
+        if name != expected_name
             && let Some(builder) = self
                 .context
                 .report_lint(&MISMATCHED_SENTINEL_NAME, name_arg)
@@ -4064,43 +4074,38 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 KnownClass::Sentinel.name(self.program_environment().python_version(self.db())),
             ));
             diagnostic.set_primary_annotation_message(format_args!(
-                "Expected \"{target_name}\", got \"{name}\""
+                "Expected \"{expected_name}\", got \"{name}\""
             ));
+            add_mismatched_name_fix(
+                &self.context,
+                &mut diagnostic,
+                name_arg,
+                &expected_name,
+                Applicability::Unsafe,
+            );
         }
 
-        Some(Type::KnownInstance(KnownInstanceType::Sentinel(
-            SentinelInstance::new(self.db(), target_name, definition),
-        )))
+        Some(sentinel)
     }
 
-    /// Sentinel names can be unqualified or include their exact enclosing class path.
-    fn sentinel_name_matches_target(&self, name: &str, target_name: &Name) -> bool {
-        if name == target_name.as_str() {
-            return true;
+    /// Returns the expected name for a sentinel assigned to `target_name`. If the supplied name
+    /// contains a dot, prefix `target_name` with the names of all enclosing classes.
+    ///
+    /// The caller checks [`Self::sentinel_definition_scope_is_supported`], so every scope
+    /// between the definition and the module is a class scope.
+    fn expected_sentinel_name<'a>(&self, name: &str, target_name: &'a str) -> Cow<'a, str> {
+        let scope = self.scope.file_scope_id(self.db());
+        if !name.contains('.') || scope.is_global() {
+            return Cow::Borrowed(target_name);
         }
 
-        let mut name_components = name.rsplit('.');
-
-        if name_components.next() != Some(target_name.as_str()) {
-            return false;
-        }
-
-        for (_, scope) in self
-            .index
-            .ancestor_scopes(self.scope.file_scope_id(self.db()))
-        {
-            match scope.node() {
-                NodeWithScopeKind::Class(class) => {
-                    if name_components.next() != Some(class.node(self.module()).name.as_str()) {
-                        return false;
-                    }
-                }
-                NodeWithScopeKind::Module => return name_components.next().is_none(),
-                _ => return false,
-            }
-        }
-
-        false
+        // We expect nesting deeper than `Outer.Middle.Inner.MISSING` to be rare, so keep
+        // four components inline (three enclosing classes and the sentinel itself).
+        let mut components = SmallVec::<[_; 4]>::new();
+        components.push(Cow::Borrowed(target_name));
+        components.extend(scope_name_components(self.module(), self.index, scope));
+        components.reverse();
+        Cow::Owned(components.join("."))
     }
 
     fn sentinel_definition_scope_is_supported(&self) -> bool {
@@ -4408,8 +4413,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 name_arg,
                 "TypeAliasType",
                 target_name,
-                name,
-                name_param_ty,
+                name.ok_or(name_param_ty),
+                Some(Applicability::Safe),
             );
         }
 
@@ -9843,7 +9848,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let env = self.program_environment();
         let db = self.db();
         let file_scope_id = self.scope().file_scope_id(db);
-        let use_def = self.index.use_def_map(file_scope_id);
+        let use_def = self.index.use_def_map(db, file_scope_id);
 
         let keyword = argument.as_variadic()?;
 
@@ -11160,13 +11165,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
         for (enclosing_scope_file_id, constraint_key) in constraint_keys {
-            let use_def = self.index.use_def_map(*enclosing_scope_file_id);
+            let use_def = self.index.use_def_map(db, *enclosing_scope_file_id);
             let place_table = self.index.place_table(*enclosing_scope_file_id);
             let place = operand
                 .filter(|op| op.scope == *enclosing_scope_file_id)
                 .map_or_else(|| place_table.place_id(expr).unwrap(), |op| op.place);
 
             match use_def.applicable_constraints(
+                db,
                 *constraint_key,
                 *enclosing_scope_file_id,
                 expr,
@@ -11289,7 +11295,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
         let header = loop_header_reachability(db, definition);
-        let use_def = self.index.use_def_map(definition.file_scope(db));
+        let use_def = self.index.use_def_map(db, definition.file_scope(db));
         let place = definition.place(db);
         let mut union = UnionBuilder::new(db, env);
 
@@ -12926,9 +12932,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 // Even if the decorator preserves concreteness, a later TypeGuard in the
                 // class body can narrow the member's type to that of an abstract method.
-                let bindings = self.index.use_def_map(definition.file_scope(self.db()));
-                may_produce_abstract_method = bindings.may_narrow(definition.place(self.db()))
-                    || !decorator_preserves_concreteness(self.db(), self.program_environment(), ty);
+                let db = self.db();
+                let bindings = self.index.use_def_map(db, definition.file_scope(db));
+                may_produce_abstract_method = bindings.may_narrow(definition.place(db))
+                    || !decorator_preserves_concreteness(db, self.program_environment(), ty);
             }
             may_produce_abstract_method |=
                 known_decorators.contains(FunctionDecorators::ABSTRACT_METHOD);
@@ -14157,7 +14164,7 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
 
         if self.qualifiers.contains(TypeQualifiers::FINAL) {
             let file_scope_id = self.binding.file_scope(db);
-            let use_def = builder.index.use_def_map(file_scope_id);
+            let use_def = builder.index.use_def_map(db, file_scope_id);
             let mut previous_bindings = use_def.bindings_at_definition(self.binding);
 
             // An assignment to a local `Final`-qualified symbol is only an error if there are prior bindings
