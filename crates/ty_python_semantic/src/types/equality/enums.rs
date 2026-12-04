@@ -321,6 +321,7 @@ impl<'db> SameEnumComparison<'db> {
         operator: ComparisonOperator,
     ) -> Option<ComparisonResult<'db>> {
         match self.truthiness(db, operator)? {
+            Truthiness::Uninhabited => Some(ComparisonResult::CanNarrow(Type::Never)),
             Truthiness::AlwaysTrue => Some(ComparisonResult::AlwaysTrue),
             Truthiness::AlwaysFalse => Some(ComparisonResult::AlwaysFalse),
             Truthiness::Ambiguous if !self.supports_domain_narrowing() => {
@@ -668,7 +669,7 @@ impl<'db> EnumValueSet<'db> {
             return None;
         }
         let (name, promotable) = match &self.members {
-            EnumValueSetMembers::All => (self.enum_class.member_names(db).next()?, true),
+            EnumValueSetMembers::All => (self.enum_class.member_names(db).first()?, true),
             EnumValueSetMembers::One { name, promotable } => (*name, *promotable),
             EnumValueSetMembers::Included(members) => {
                 let (name, promotable) = members.first()?;
@@ -677,6 +678,7 @@ impl<'db> EnumValueSet<'db> {
             EnumValueSetMembers::AllExcept(complement) => (
                 self.enum_class
                     .member_names(db)
+                    .iter()
                     .find(|name| !complement.excluded_names(db).contains(*name))?,
                 true,
             ),
@@ -938,6 +940,7 @@ impl<'db> ProjectedEnumComparison<'db> {
         operator: ComparisonOperator,
     ) -> Option<ComparisonResult<'db>> {
         match self.truthiness(operator) {
+            Truthiness::Uninhabited => Some(ComparisonResult::CanNarrow(Type::Never)),
             Truthiness::AlwaysTrue => Some(ComparisonResult::AlwaysTrue),
             Truthiness::AlwaysFalse => Some(ComparisonResult::AlwaysFalse),
             Truthiness::Ambiguous if operator.condition_expects_equality(branch) => {
@@ -989,6 +992,7 @@ enum EnumComparisonKeyDomain<'db> {
     Str,
     Bytes,
     Tuple,
+    List,
     Dict,
 }
 
@@ -1000,6 +1004,7 @@ impl<'db> EnumComparisonKeyDomain<'db> {
             KnownComparisonSemantics::Str => Self::Str,
             KnownComparisonSemantics::Bytes => Self::Bytes,
             KnownComparisonSemantics::Tuple => Self::Tuple,
+            KnownComparisonSemantics::List => Self::List,
             KnownComparisonSemantics::Dict => Self::Dict,
         }
     }
@@ -1131,9 +1136,9 @@ fn enum_class_key_profile<'db>(
         operator,
     );
     let members: Box<[(Name, Option<LiteralValueTypeKind<'db>>)]> = enum_class
-        .members(db)
+        .member_names(db)
         .iter()
-        .map(|(name, _)| {
+        .map(|name| {
             (
                 name.clone(),
                 semantics.and_then(|semantics| {
@@ -1165,6 +1170,16 @@ struct SameEnumComparisonProfile {
     members_are_exhaustive: bool,
     members_compare_by_identity: bool,
     comparison_keys: Option<SameEnumComparisonKeys>,
+}
+
+/// Whether equality between values of this enum is equivalent to canonical member identity.
+pub(in crate::types) fn enum_has_distinct_member_equality(
+    db: &dyn Db,
+    enum_class: EnumClassLiteral<'_>,
+) -> bool {
+    let profile = same_enum_comparison_profile(db, enum_class, ComparisonOperator::Equality);
+    profile.members_are_exhaustive
+        && profile.comparison_keys == Some(SameEnumComparisonKeys::Distinct)
 }
 
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]

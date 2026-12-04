@@ -2,7 +2,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use get_size2::GetSize;
+use get_size2::{GetSize, GetSizeTracker};
 use ruff_python_ast::{
     AnyRootNodeRef, HasNodeIndex, ModExpression, ModModule, NodeIndex, NodeIndexError,
     PythonVersion, StringLiteral,
@@ -13,7 +13,7 @@ use ruff_python_parser::{
 };
 
 use crate::files::File;
-use crate::source::source_text;
+use crate::source::{read_source_text, source_text};
 use crate::{Db, PythonFile};
 
 /// Returns the parsed AST of `file`, including its token stream.
@@ -28,10 +28,10 @@ use crate::{Db, PythonFile};
 /// The other reason is that Ruff's AST doesn't implement `Eq` which Salsa requires
 /// for determining if a query result is unchanged.
 ///
-/// The LRU capacity of 200 was picked without any empirical evidence that it's optimal,
+/// The eviction capacity of 200 was picked without any empirical evidence that it's optimal,
 /// instead it's a wild guess that it should be unlikely that incremental changes involve
 /// more than 200 modules. Parsed ASTs within the same revision are never evicted by Salsa.
-#[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size, lru=200)]
+#[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size, eviction(policy = sieve, capacity = 200))]
 pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     let source_file = file.file(db);
     let python_version = file.python_version(db);
@@ -42,12 +42,18 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     ParsedModule::new(source_file, python_version, parsed)
 }
 
-pub(super) fn disable_lru(db: &mut dyn Db) {
-    parsed_module::set_lru_capacity(db, 0);
+pub(super) fn disable_eviction(db: &mut dyn Db) {
+    parsed_module::set_eviction_capacity(db, 0);
 }
 
 fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
-    let source = source_text(db, file);
+    // A bundled stub's AST is often enough for type inference. Only cache its decompressed
+    // source if a caller asks for the text itself.
+    let source = if file.path(db).is_vendored_path() {
+        read_source_text(db, file)
+    } else {
+        source_text(db, file)
+    };
     let ty = file.source_type(db);
 
     let options = ParseOptions::from(ty).with_target_version(target_version);
@@ -108,11 +114,10 @@ pub fn parsed_string_annotation(
 ///
 /// This type manages instances of the module AST. A particular instance of the AST
 /// is represented with the [`ParsedModuleRef`] type.
-#[derive(Clone, get_size2::GetSize)]
+#[derive(Clone)]
 pub struct ParsedModule {
     file: File,
     python_version: PythonVersion,
-    #[get_size(size_fn = arc_swap_size)]
     inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
 }
 
@@ -151,24 +156,45 @@ impl ParsedModule {
         };
 
         ParsedModuleRef {
-            module: self.clone(),
             indexed: parsed,
+            #[cfg(debug_assertions)]
+            file: self.file,
+            #[cfg(debug_assertions)]
+            python_version: self.python_version,
+        }
+    }
+
+    /// Loads the parsed module and simultaneously notes whether the underlying
+    /// file is closed. If so, we proactively clear its AST from the Salsa cache
+    /// when the returned guard is dropped.
+    ///
+    /// This is intended for use in language server operations that scan all of
+    /// the files in a workspace, often exceeding the cache capacity for parsed
+    /// modules. Clearing ASTs proactively helps mitigate unpredictable pauses
+    /// that would otherwise occur on the next database update, but it can also
+    /// reduce the efficiency of our cache, so we should replace this with a more
+    /// robust solution eventually: <https://github.com/astral-sh/ty/issues/3909>.
+    pub fn load_then_clear_on_drop(&self, db: &dyn Db) -> ParsedModuleGuard {
+        ParsedModuleGuard {
+            module: self.load(db),
+            clear_on_drop: self.is_file_closed(db).then(|| self.clone()),
+        }
+    }
+
+    fn is_file_closed(&self, db: &dyn Db) -> bool {
+        !db.system().is_file_open(self.file.path(db))
+    }
+
+    /// Clears the cached AST if the file is closed. This never loads the AST.
+    pub fn clear_if_closed(&self, db: &dyn Db) {
+        if self.is_file_closed(db) {
+            self.clear();
         }
     }
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
     pub fn clear(&self) {
         self.inner.store(None);
-    }
-
-    /// Returns the file to which this module belongs.
-    pub fn file(&self) -> File {
-        self.file
-    }
-
-    /// Returns the Python version used to parse this module.
-    pub fn python_version(&self) -> PythonVersion {
-        self.python_version
     }
 }
 
@@ -186,17 +212,45 @@ impl PartialEq for ParsedModule {
 
 impl Eq for ParsedModule {}
 
+impl GetSize for ParsedModule {
+    fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        if !tracker.track(Arc::as_ptr(&self.inner)) {
+            return (0, tracker);
+        }
+
+        // The cache slot stays allocated even after the AST is cleared.
+        let slot_size = size_of_val(&*self.inner);
+        let (ast_size, tracker) = self.inner.load().get_heap_size_with_tracker(tracker);
+        (slot_size + ast_size, tracker)
+    }
+}
+
 /// Cheap cloneable wrapper around an instance of a module AST.
 #[derive(Clone)]
 pub struct ParsedModuleRef {
-    module: ParsedModule,
     indexed: Arc<indexed::IndexedModule>,
+    #[cfg(debug_assertions)]
+    file: File,
+    #[cfg(debug_assertions)]
+    python_version: PythonVersion,
 }
 
 impl ParsedModuleRef {
-    /// Returns a reference to the [`ParsedModule`] that this instance was loaded from.
-    pub fn module(&self) -> &ParsedModule {
-        &self.module
+    /// Returns the file associated with this AST.
+    #[cfg(debug_assertions)]
+    pub fn file(&self) -> File {
+        self.file
+    }
+
+    /// Returns the Python version used to parse this AST.
+    #[cfg(debug_assertions)]
+    pub fn python_version(&self) -> PythonVersion {
+        self.python_version
+    }
+
+    /// Number of indexed nodes in the root AST.
+    pub fn node_count(&self) -> usize {
+        self.indexed.node_count()
     }
 
     /// Returns a reference to the AST node at the given index.
@@ -213,15 +267,25 @@ impl std::ops::Deref for ParsedModuleRef {
     }
 }
 
-/// Returns the heap-size of the currently stored `T` in the `ArcSwap`.
-fn arc_swap_size<T>(arc_swap: &Arc<ArcSwapOption<T>>) -> usize
-where
-    T: GetSize,
-{
-    if let Some(value) = &*arc_swap.load() {
-        T::get_heap_size(value)
-    } else {
-        0
+/// A parsed module reference that clears the cached AST on drop if the file was closed when loaded.
+pub struct ParsedModuleGuard {
+    module: ParsedModuleRef,
+    clear_on_drop: Option<ParsedModule>,
+}
+
+impl std::ops::Deref for ParsedModuleGuard {
+    type Target = ParsedModuleRef;
+
+    fn deref(&self) -> &Self::Target {
+        &self.module
+    }
+}
+
+impl Drop for ParsedModuleGuard {
+    fn drop(&mut self) {
+        if let Some(module) = &self.clear_on_drop {
+            module.clear();
+        }
     }
 }
 
@@ -396,7 +460,7 @@ mod indexed {
                                 aligned && address.is_multiple_of(Self::ALIGNMENT),
                             )
                         });
-                let offset_bits = usize::BITS - ((max - base) / Self::ALIGNMENT).leading_zeros();
+                let offset_bits = ((max - base) / Self::ALIGNMENT).bit_width();
                 let relative_bits = u8::try_from(offset_bits)
                     .expect("an address offset cannot require more than u8::MAX bits")
                     + Self::KIND_BITS;
@@ -488,12 +552,10 @@ mod indexed {
             }
         }
 
-        #[cfg(test)]
         fn len(&self) -> usize {
-            self.chunks
-                .iter()
-                .map(|chunk| usize::from(chunk.entry_count))
-                .sum()
+            self.chunks.split_last().map_or(0, |(last, full)| {
+                full.len() * Self::CHUNK_LEN + usize::from(last.entry_count)
+            })
         }
 
         fn get(&self, index: usize) -> (usize, RootNodeKind) {
@@ -595,6 +657,10 @@ mod indexed {
                 .index = index;
 
             inner
+        }
+
+        pub(super) fn node_count(&self) -> usize {
+            self.index.len()
         }
 
         /// Returns the node at the given index.
@@ -940,12 +1006,14 @@ mod tests {
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
     use crate::parsed::parsed_module;
+    use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
     };
     use crate::tests::TestDb;
     use crate::vendored::{VendoredFileSystemBuilder, VendoredPath};
     use ruff_python_ast::PythonVersion;
+    use salsa::EventKind;
     use zip::CompressionMethod;
 
     #[test]
@@ -1040,10 +1108,19 @@ else:
 
         let file = vendored_path_to_file(&db, VendoredPath::new("path.pyi")).unwrap();
 
-        let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
-        let parsed = parsed_module(&db, file).load(&db);
+        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let parsed = parsed_module(&db, python_file).load(&db);
 
         assert!(parsed.has_valid_syntax());
+
+        // Parsing alone leaves the source-text query unevaluated.
+        db.clear_salsa_events();
+        let _ = source_text(&db, file);
+        assert!(
+            db.take_salsa_events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
+        );
     }
 
     #[test]

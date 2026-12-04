@@ -32,7 +32,7 @@ use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeKind};
 use ty_python_semantic::{
     Db as SemanticDb, FixtureExposure, FixtureNameSource, ImportAliasResolution,
     ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
-    fixture_exposures_for_definition, pytest_global_plugin_files,
+    fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 
 /// Salsa snapshots coordinate clone and drop through shared state. For cached files that don't
@@ -98,7 +98,7 @@ pub(crate) fn references(
     mode: ReferencesMode,
 ) -> Option<Vec<ReferenceTarget>> {
     let model = SemanticModel::new(db, file);
-    let target_text = goto_target.to_string()?.into_owned();
+    let target_text = goto_target.to_string()?;
 
     let target_definitions = goto_target
         .definitions(&model, mode.to_import_alias_resolution())?
@@ -124,7 +124,8 @@ pub(crate) fn references(
     });
 
     let search = LocalReferenceSearch {
-        target_text,
+        target_text: &target_text,
+        matcher: NameMatcher::new(&target_text),
         target_definitions,
         import_alias_resolution,
         fixture_resolution,
@@ -167,6 +168,13 @@ fn references_for_search(
                     .iter()
                     .map(|file| file.file(db)),
             );
+            // Fixtures in plugins registered through `pytest_plugins` can request the target
+            // fixture, and those plugins can be outside the project.
+            files.extend(
+                pytest_registered_plugin_files(db, file)
+                    .iter()
+                    .map(|plugin| plugin.file(db)),
+            );
             files.remove(&source_file);
             files.into_iter().collect()
         } else {
@@ -177,13 +185,12 @@ fn references_for_search(
                 .collect()
         };
         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
-        let matcher = NameMatcher::new(search.target_text.as_str());
         let other_references = files
             .into_par_iter()
             .with_min_len(minimum_job_len)
             .map_with_db(db, |db, other_file| {
                 let source = ruff_db::source::source_text(db, other_file);
-                if !matcher.may_match(&source) {
+                if !search.matcher.may_match(&source) {
                     return Vec::new();
                 }
 
@@ -252,7 +259,9 @@ fn references_for_keyword_arguments_in_file(
     );
 
     let parsed = parsed_module(db, file.python_file(db));
-    let module = parsed.load(db);
+    // Reference and rename searches can scan the whole project, so release closed files' ASTs
+    // as we go.
+    let module = parsed.load_then_clear_on_drop(db);
     let model = SemanticModel::new(db, file);
     let mut references = Vec::new();
 
@@ -305,7 +314,9 @@ fn references_for_file(
     mode: ReferencesMode,
 ) -> Vec<ReferenceTarget> {
     let parsed = parsed_module(db, file.python_file(db));
-    let module = parsed.load(db);
+    // Reference and rename searches can scan the whole project, so release closed files' ASTs
+    // as we go.
+    let module = parsed.load_then_clear_on_drop(db);
     let model = SemanticModel::new(db, file);
     let mut references = Vec::new();
 
@@ -402,7 +413,8 @@ impl<'db> FixtureReferenceTarget<'db> {
         mode: ReferencesMode,
     ) -> Option<Vec<ReferenceTarget>> {
         let search = LocalReferenceSearch {
-            target_text: self.name.to_string(),
+            target_text: &self.name,
+            matcher: NameMatcher::new(&self.name),
             target_definitions: Definitions::new(Vec::new()),
             import_alias_resolution: ImportAliasResolution::PreserveAliases,
             fixture_resolution: Some(self.resolution),
@@ -448,7 +460,8 @@ impl<'db> FixtureReferenceTarget<'db> {
 }
 
 struct LocalReferenceSearch<'db> {
-    target_text: String,
+    target_text: &'db str,
+    matcher: NameMatcher<'db>,
     target_definitions: Definitions<'db>,
     import_alias_resolution: ImportAliasResolution,
     fixture_resolution: Option<FixtureReferenceResolution<'db>>,
@@ -669,8 +682,13 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 // the matching slot string too.
                 self.check_slots_string_literal(string_expr);
 
-                // Highlight the sub-AST of a string annotation
-                if let Some((sub_ast, sub_model)) = self.model.enter_string_annotation(string_expr)
+                // Checking whether a string is an annotation can require inferring its entire
+                // scope. First look for the name in the literal: ty only parses annotations
+                // whose decoded value matches the source between the quotes.
+                if let Some(literal) = string_expr.as_single_part_string()
+                    && self.search.matcher.may_match(literal.as_str())
+                    && let Some((sub_ast, sub_model)) =
+                        self.model.enter_string_annotation(string_expr)
                 {
                     let mut sub_finder = LocalReferencesFinder {
                         model: &sub_model,
@@ -851,7 +869,7 @@ impl<'a> LocalReferencesFinder<'a> {
                 let resolution = fixture_reference_resolution_for_definition(
                     self.model.db(),
                     definition,
-                    &self.search.target_text,
+                    self.search.target_text,
                 );
                 !resolution.roots.is_disjoint(&fixture_resolution.roots)
             })

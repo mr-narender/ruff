@@ -100,7 +100,7 @@ fn explicit_fixture_name_at_offset<'db>(
         }
     };
     let definition = ty_python_core::semantic_index(model.db(), model.program_file())
-        .expect_single_definition(function);
+        .expect_single_definition(model.db(), function);
     let exposures = fixture_exposures_for_definition(model.db(), definition);
 
     let exposure = exposures.iter().find(|exposure| {
@@ -722,6 +722,26 @@ cls = MyClass
         3 |
         4 | class MyClass:
           |       -------
+        "#);
+    }
+
+    #[test]
+    fn normalized_name_in_nested_string_annotation() {
+        let test = cursor_test(
+            r#"
+            class <CURSOR>C: ...
+            value: "list['𝒞']"
+            "#,
+        );
+
+        assert_snapshot!(test.references(), @r#"
+        info[references]: Found 2 references
+         --> main.py:2:7
+          |
+        2 | class C: ...
+          |       -
+        3 | value: "list['𝒞']"
+          |               -
         "#);
     }
 
@@ -3002,6 +3022,221 @@ class C:
           |              --------
         3 |     print(tmp_path)
           |           --------
+        ");
+    }
+
+    #[test]
+    fn references_pytest_fixture_from_registered_plugin() {
+        let mut builder = pytest_cursor_test_builder();
+        let test = builder
+            .source(
+                "conftest.py",
+                r#"
+                pytest_plugins = ["plugin"]
+                "#,
+            )
+            .site_packages(
+                "plugin.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(resource<CURSOR>):
+                    print(resource)
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> site-packages/plugin.py:5:5
+          |
+        5 | def resource(): ...
+          |     --------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(resource):
+          |              --------
+        3 |     print(resource)
+          |           --------
+        ");
+    }
+
+    #[test]
+    fn references_pytest_fixture_declared_in_registered_plugin() {
+        let mut builder = pytest_cursor_test_builder();
+        let test = builder
+            .source(
+                "conftest.py",
+                r#"
+                pytest_plugins = ["plugin"]
+                "#,
+            )
+            .source(
+                "plugin.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource<CURSOR>(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(resource):
+                    print(resource)
+                "#,
+            )
+            .source(
+                "nested/conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+                "#,
+            )
+            .source(
+                "nested/test_nested.py",
+                r#"
+                def test_nested(resource): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> src/plugin.py:5:5
+          |
+        5 | def resource(): ...
+          |     --------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(resource):
+          |              --------
+        3 |     print(resource)
+          |           --------
+        ");
+    }
+
+    #[test]
+    fn references_pytest_fixture_reexported_by_registered_plugin() {
+        let mut builder = pytest_cursor_test_builder();
+        let test = builder
+            .source(
+                "conftest.py",
+                r#"
+                pytest_plugins = ["plugin"]
+                "#,
+            )
+            .source(
+                "plugin.py",
+                r#"
+                from fixtures import resource
+                "#,
+            )
+            .source(
+                "fixtures.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(resource<CURSOR>):
+                    print(resource)
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 4 references
+         --> src/fixtures.py:5:5
+          |
+        5 | def resource(): ...
+          |     --------
+          |
+         ::: src/plugin.py:2:22
+          |
+        2 | from fixtures import resource
+          |                      --------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(resource):
+          |              --------
+        3 |     print(resource)
+          |           --------
+        ");
+    }
+
+    #[test]
+    fn references_pytest_fixture_requested_by_registered_plugin() {
+        let mut builder = pytest_cursor_test_builder();
+        let test = builder
+            .source(
+                "conftest.py",
+                r#"
+                pytest_plugins = ["consumer"]
+                "#,
+            )
+            .site_packages(
+                "consumer.py",
+                r#"
+                import pytest
+
+                pytest_plugins = ["provider"]
+
+                @pytest.fixture
+                def consumer(resource): ...
+                "#,
+            )
+            .site_packages(
+                "provider.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(resource<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> site-packages/consumer.py:7:14
+          |
+        7 | def consumer(resource): ...
+          |              --------
+          |
+         ::: site-packages/provider.py:5:5
+          |
+        5 | def resource(): ...
+          |     --------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(resource): ...
+          |              --------
         ");
     }
 
