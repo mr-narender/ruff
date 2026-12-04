@@ -665,6 +665,27 @@ fn benchmark_optional_str_enum_comparison(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[optional_str_enum_comparison]", &code);
 }
 
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5206>.
+///
+/// Calling `.lower()` prevents ty from ruling out aliases. Building a union of
+/// exclusions for `text` used to require comparing every pair of enum members.
+fn benchmark_str_enum_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("from enum import StrEnum\n\nclass Code(StrEnum):\n");
+    for index in 0..256 {
+        writeln!(code, "    M{index} = 'M{index}'.lower()").ok();
+    }
+    code.push_str(
+        "
+def unmatched(code: Code, text: str) -> str | None:
+    if code == text:
+        return None
+    return text
+",
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[str_enum_exclusions]", &code);
+}
+
 /// Ensure explicit enum-literal unions are compared as value sets, not member pairs.
 fn benchmark_enum_literal_union_comparison(criterion: &mut Criterion) {
     const NUM_ENUM_MEMBERS: usize = 256;
@@ -1949,6 +1970,22 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
         &type_form,
     );
 
+    // Looking up one inherited method binds the same function to each subclass. Building
+    // the union of bound methods should avoid caching a comparison for every receiver pair.
+    let mut methods = String::from("class Base:\n    def link(self) -> None: ...\n");
+    for index in 0..NUM_CLASSES {
+        writeln!(methods, "class C{index}(Base): ...").ok();
+    }
+    let instances = (0..NUM_CLASSES)
+        .map(|index| format!("C{index}()"))
+        .join(", ");
+    writeln!(
+        methods,
+        "def lookup():\n    for item in [{instances}]:\n        _ = item.link"
+    )
+    .ok();
+    benchmark_micro_case(criterion, "ty_micro[inherited_method_union_256]", &methods);
+
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
     let mut split = String::from("from typing import Literal\nU1 = Literal[0] | Literal[1]\n");
@@ -2113,6 +2150,39 @@ fn benchmark_class_or_pattern_captures(criterion: &mut Criterion) {
         benchmark_micro_case(
             criterion,
             &format!("ty_micro[class_or_pattern_captures_{num_classes}]"),
+            &code,
+        );
+    }
+}
+
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5187>.
+///
+/// Each class can have a subclass that implements `Mapping`. Computing what reaches the
+/// second case used to negate a union of intersections, one per class, at exponential cost.
+fn benchmark_mapping_class_pattern_fallthrough(criterion: &mut Criterion) {
+    for num_classes in [8, 12] {
+        let classes = (0..num_classes)
+            .map(|i| format!("class C{i}: ..."))
+            .join("\n");
+        let members = (0..num_classes).map(|i| format!("C{i}")).join(", ");
+        let code = format!(
+            "from collections.abc import Mapping
+from typing import Union
+
+{classes}
+
+def f(subject: Union[{members}]) -> None:
+    match subject:
+        case Mapping():
+            pass
+        case C0():
+            pass
+"
+        );
+
+        benchmark_micro_case(
+            criterion,
+            &format!("ty_micro[mapping_class_pattern_fallthrough_{num_classes}]"),
             &code,
         );
     }
@@ -2418,6 +2488,21 @@ fn benchmark_literal_match_fallthrough_guarded_any(criterion: &mut Criterion) {
         "ty_micro[literal_match_fallthrough_guarded_any]",
         &literal_match_fallthrough_code(true),
     );
+}
+
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5224>.
+///
+/// Each `elif` reads `value` with all preceding literals excluded. Storing a separate copy
+/// of those exclusions for each comparison takes quadratic space even when every branch returns.
+fn benchmark_str_equality_fallthrough(criterion: &mut Criterion) {
+    let mut code = String::from("def decode(value: str) -> int:\n");
+    for i in 0..512 {
+        let keyword = if i == 0 { "if" } else { "elif" };
+        writeln!(code, "    {keyword} value == 'S{i}': return {i}").ok();
+    }
+    code.push_str("    return -1\n");
+
+    benchmark_micro_case(criterion, "ty_micro[str_equality_fallthrough]", &code);
 }
 
 /// Benchmarks guarded fallthrough through many equality checks.
@@ -3285,6 +3370,7 @@ criterion_group!(
     benchmark_many_enum_members,
     benchmark_narrowed_str_enum_comparison,
     benchmark_optional_str_enum_comparison,
+    benchmark_str_enum_exclusions,
     benchmark_enum_literal_union_comparison,
     benchmark_repeated_str_enum_comparisons,
     benchmark_cross_str_enum_comparison,
@@ -3317,10 +3403,12 @@ criterion_group!(
     benchmark_literal_union_aliases,
     benchmark_large_union_narrowing,
     benchmark_class_or_pattern_captures,
+    benchmark_mapping_class_pattern_fallthrough,
     benchmark_large_isinstance_narrowing,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_literal_match_fallthrough_guarded_any,
+    benchmark_str_equality_fallthrough,
     benchmark_literal_equality_fallthrough_guarded_any,
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,

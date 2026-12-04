@@ -903,10 +903,8 @@ pub(super) fn walk_signature<'db, V: super::visitor::TypeVisitor<'db> + ?Sized>(
     for ty in signature.receiver_constraint_types() {
         visitor.visit_type(db, ty);
     }
-    // By default we usually don't visit the type of the default value,
-    // as it isn't relevant to most things
     for parameter in &signature.parameters {
-        visitor.visit_type(db, parameter.annotated_type());
+        visitor.visit_parameter(db, parameter);
     }
     if !signature.is_paramspec_value() {
         visitor.visit_type(db, signature.return_ty);
@@ -5592,7 +5590,7 @@ impl<'db> Parameters<'db> {
 
         let default_type = |param: &ast::ParameterWithDefault| {
             param.default().map(|_| {
-                ParameterDefault::Deferred(index.expect_single_definition(&param.parameter))
+                ParameterDefault::Deferred(index.expect_single_definition(db, &param.parameter))
             })
         };
 
@@ -6364,7 +6362,7 @@ impl<'db> Parameter<'db> {
         parameter: &ast::Parameter,
         kind: ParameterKind<'db>,
     ) -> Self {
-        let definition = Some(index.expect_single_definition(parameter));
+        let definition = Some(index.expect_single_definition(db, parameter));
 
         let (annotated_type, inferred_annotation, annotation_flags, has_starred_annotation) =
             if let Some(annotation) = parameter.annotation() {
@@ -6608,7 +6606,7 @@ fn parameter_default_type<'db>(db: &'db dyn Db, parameter: Definition<'db>) -> T
         return Type::unknown();
     };
     let program_file = parameter.program_file(db);
-    let function = semantic_index(db, program_file).expect_single_definition(function);
+    let function = semantic_index(db, program_file).expect_single_definition(db, function);
     let module = parsed_module(db, program_file.python_file(db)).load(db);
     let Some(default) = node.node(&module).default() else {
         return Type::unknown();

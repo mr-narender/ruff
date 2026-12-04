@@ -16,6 +16,7 @@ use ruff_db::PythonFile;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 
 use crate::types::Type;
+use crate::types::list_members::MemberNames;
 use crate::{Db, SemanticModel, stylist};
 use ruff_db::source::{SourceText, source_text};
 use ruff_diagnostics::Edit;
@@ -97,7 +98,25 @@ impl<'a> Importer<'a> {
         node: ast::AnyNodeRef<'_>,
         at: TextSize,
     ) -> MembersInScope<'a> {
-        MembersInScope::new(self.db, self.file, self.parsed, node, at)
+        MembersInScope::new(self.db, self.file, self.parsed, node, at, MemberNames::All)
+    }
+
+    /// Resolve only the names that can conflict with an import of `member` from `module`.
+    /// Unlike completions, an inlay hint already knows which names it needs.
+    pub fn members_for_import(
+        &self,
+        node: ast::AnyNodeRef<'_>,
+        module: &str,
+        member: &str,
+    ) -> MembersInScope<'a> {
+        MembersInScope::new(
+            self.db,
+            self.file,
+            self.parsed,
+            node,
+            node.start(),
+            MemberNames::Only(&[module, member]),
+        )
     }
 
     /// Builds a best-effort import action for this module, usually for an IDE completion.
@@ -131,10 +150,7 @@ impl<'a> Importer<'a> {
     /// might be an alias, or the corresponding module might already be
     /// imported in a qualified way.
     pub fn import(&self, request: ImportRequest<'_>, members: &MembersInScope) -> ImportAction {
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         let request = request.avoid_conflicts(self.db, importing_file, members);
         let mut symbol_text: Box<str> = request.member.unwrap_or(request.module).into();
         let Some(response) = self.find(importing_file, &request, members.at) else {
@@ -327,10 +343,7 @@ impl<'a> Importer<'a> {
         at: TextSize,
     ) -> Option<ImportAction> {
         let index = semantic_index(self.db, self.file);
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         for request in [
             request,
             ImportRequest {
@@ -549,10 +562,11 @@ impl<'ast> MembersInScope<'ast> {
         parsed: &'ast ParsedModuleRef,
         node: ast::AnyNodeRef<'_>,
         at: TextSize,
+        names: MemberNames<'_>,
     ) -> MembersInScope<'ast> {
         let model = SemanticModel::new(db, file);
         let map = model
-            .members_in_scope_at(node)
+            .members_in_scope_at(node, names)
             .into_iter()
             .map(|(name, memberdef)| {
                 let def = memberdef.first_reachable_definition;

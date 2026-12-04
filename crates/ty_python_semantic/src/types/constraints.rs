@@ -1379,6 +1379,12 @@ struct ConstraintSetStorage<'db> {
     /// structures.
     constraints: InternedArena<ConstraintId, Constraint<'db>>,
 
+    /// A view of `constraints` that ignores the provenance of each constraint. The keys of this
+    /// cache are _normalized_ constraints, where each has an "empty" provenance. Each value is the
+    /// ID of an arbitrary constraint already interned in `constraints` that matches the normalized
+    /// constraint.
+    constraint_representatives: FxHashMap<AtomicConstraint<'db>, AtomicConstraintId>,
+
     /// Typevars are interned so that they have a stable ordering within this builder, which does
     /// not depend on their salsa IDs. (The salsa IDs are not stable, since each typevar can be
     /// used (possibly indirectly) in expressions in different files, and there are no guarantees
@@ -1841,6 +1847,11 @@ impl<'db> ConstraintSetStorage<'db> {
             panic!("atomic constraint should be atomic");
         };
         *atomic
+    }
+
+    fn constraint_representative(&mut self, id: AtomicConstraintId) -> AtomicConstraintId {
+        let key = self.atomic_constraint_data(id).without_provenance();
+        *self.constraint_representatives.entry(key).or_insert(id)
     }
 
     fn cached_constraint_bound_depth(
@@ -2585,8 +2596,14 @@ impl<'db> UpperBound<'db> {
             )
         };
         let mut always = true;
-        for clause in self.iter_clauses(source) {
-            if !when_assignable(clause)
+        for (index, clause) in self.iter_clauses(source).enumerate() {
+            let relation = when_assignable(clause);
+            // The conjunction below would stop at the first false relation. If it
+            // comes first, there are no earlier imports to charge to the budget.
+            if index == 0 && relation.node == ALWAYS_FALSE {
+                return Ok(false);
+            }
+            if !relation
                 .query(|_, when| when.try_is_always_satisfied(db, env, inferable, construction))?
             {
                 always = false;
@@ -5654,6 +5671,11 @@ impl Assignment<ConstraintId> {
 }
 
 impl Assignment<AtomicConstraintId> {
+    /// Uses the same representative ID for constraints that differ only in provenance.
+    fn ignoring_provenance(self, storage: &mut ConstraintSetStorage<'_>) -> Self {
+        self.map(|id| storage.constraint_representative(id))
+    }
+
     fn into_inner(self) -> Assignment<ConstraintId> {
         self.map(AtomicConstraintId::into_inner)
     }
@@ -6508,6 +6530,52 @@ mod tests {
         }
 
         assert!(positive_results > 0);
+    }
+
+    #[test]
+    fn first_valid_candidate_can_fit_when_the_full_search_exceeds_the_budget() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let int = known_instance(db, KnownClass::Int);
+        let t = create_typevar(db, "T")
+            .map_bound_or_constraints(db, |_| Some(TypeVarBoundOrConstraints::UpperBound(int)));
+
+        // Three independent choices of lower bounds give eight valid paths. The estimate
+        // for visiting all eight exceeds the budget, but the first path fits.
+        let lower = |n| {
+            create_constraint_set_with_bounds(db, &env, build, t, Some(Type::int_literal(n)), None)
+        };
+        let set = [0, 2, 4]
+            .into_iter()
+            .when_all(db, build, |n| lower(n).or(db, build, || lower(n + 1)));
+        let collect = |search| {
+            CandidateSolutions::compute(
+                db,
+                &env,
+                set,
+                TypeVarSet::All,
+                SolutionLimits::bounded(
+                    SolutionBudget {
+                        visits: 40,
+                        ..SolutionBudget::default()
+                    },
+                    build.budget,
+                ),
+                UnspecializedTypeVarPolicy::Ignore,
+                search,
+            )
+        };
+        assert_eq!(
+            collect(CandidateSearch::All(ReportDiagnostics::Yes)),
+            Err(ProjectionError::TraversalBudgetExceeded)
+        );
+        assert_matches!(
+            collect(CandidateSearch::FirstValid(1)),
+            Ok(CandidateSolutions::Constrained(paths))
+                if paths.len() == 1 && matches!(paths[0].validity, SolutionValidity::Valid)
+        );
     }
 
     #[test]
