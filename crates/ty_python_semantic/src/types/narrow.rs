@@ -905,7 +905,7 @@ fn specialize_narrowing_target_from_intersection<'db>(
         .iter()
         .filter_map(|element| {
             let subject_class = element.nominal_class(db, env)?;
-            subject_class.static_class_literal(db)?.1?;
+            subject_class.into_generic_alias()?;
             let target_base = target_identity
                 .iter_mro(db)
                 .filter_map(ClassBase::into_class)
@@ -997,7 +997,7 @@ fn specialize_narrowing_target<'db>(
     };
 
     // An unspecialized class cannot contribute type arguments to the narrowing target.
-    subject_class.static_class_literal(db)?.1?;
+    subject_class.into_generic_alias()?;
 
     let target_class =
         if subject_class.is_subtype_of_class_literal(db, target_class.class_literal(db)) {
@@ -2663,19 +2663,11 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
                 member_ty = Some(specialized_member_ty);
             } else if use_generic_filtering
                 && let Some(pattern_class) = context.class
-                && pattern_class
-                    .generic_context(db)
-                    .and_then(|generic_context| {
-                        pattern_class
-                            .instance_member(
-                                db,
-                                &self.env,
-                                Some(generic_context.identity_specialization(db)),
-                                name.as_str(),
-                            )
-                            .place
-                            .ignore_possibly_undefined()
-                    })
+                && let class @ ClassType::Generic(_) = pattern_class.identity_specialization(db)
+                && class
+                    .instance_member(db, &self.env, name.as_str())
+                    .place
+                    .ignore_possibly_undefined()
                     .is_some_and(|ty| ty.has_typevar(db, &self.env))
             {
                 let unknown_pattern_class = pattern_class.unknown_specialization(db);
