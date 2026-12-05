@@ -1,11 +1,11 @@
 use crate::Db;
+use crate::types::typevar::TypeVarSet;
 use ruff_python_ast as ast;
 use ruff_text_size::TextRange;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 
-use crate::ProgramEnvironment;
 use crate::types::call::{CallArguments, CallDunderError};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
@@ -16,6 +16,7 @@ use crate::types::equality::{
 };
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::known_instance::{FunctoolsPartialInstance, InternedType, MethodWrapper};
+use crate::types::literal::{LiteralComparisonKind, LiteralMembership, WideLiteralComparison};
 use crate::types::tuple::{Tuple, TupleSpec};
 use crate::types::{
     BoundMethodType, CallableType, DynamicType, FunctionType, IntersectionBuilder,
@@ -23,6 +24,7 @@ use crate::types::{
     LiteralValueTypeKind, MemberLookupPolicy, PropertyInstanceType, Type, TypeContext,
     TypeTransformer, TypeVarBoundOrConstraints, UnionBuilder,
 };
+use crate::{Program, ProgramEnvironment};
 use ty_python_core::Truthiness;
 
 impl<'db> Type<'db> {
@@ -390,6 +392,10 @@ impl<'db> Type<'db> {
                         | KnownBoundMethodType::ConstraintSetForAll(_)
                         | KnownBoundMethodType::ConstraintSetSolutionsFor(_)
                         | KnownBoundMethodType::ConstraintSetSolutions(_)
+                        | KnownBoundMethodType::ConstraintSetIsAlwaysSatisfied(_)
+                        | KnownBoundMethodType::ConstraintSetIsNeverSatisfied(_)
+                        | KnownBoundMethodType::ConstraintSetIsTriviallyAlwaysSatisfied(_)
+                        | KnownBoundMethodType::ConstraintSetIsTriviallyNeverSatisfied(_)
                         | KnownBoundMethodType::ConstraintSetWithDetailedDisplay(_) => {
                             (method, NegativeRetention::Stable)
                         }
@@ -550,6 +556,9 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         other: Type<'db>,
     ) -> Truthiness {
+        if let Some(comparison) = WideLiteralComparison::new(db, env, self, other) {
+            return comparison.truthiness(db, LiteralComparisonKind::Identity);
+        }
         let is_singleton_or_intersection_with_singleton = |ty: Type<'db>| {
             ty.is_singleton(db, env)
                 || ty
@@ -614,7 +623,7 @@ type BinaryComparisonVisitor<'db> = CycleDetector<
 >;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum RichCompareOperator {
+pub(in crate::types) enum RichCompareOperator {
     Eq,
     Ne,
     Gt,
@@ -637,6 +646,39 @@ impl From<RichCompareOperator> for ast::CmpOp {
 }
 
 impl RichCompareOperator {
+    /// Reuse the result of normal and reflected method dispatch across comparison sites.
+    /// A missing result leaves any operator-specific fallback to the caller.
+    pub(in crate::types) fn try_call<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        left: Type<'db>,
+        right: Type<'db>,
+        policy: MemberLookupPolicy,
+    ) -> Option<Type<'db>> {
+        #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        fn call_rich_comparison<'db>(
+            db: &'db dyn Db,
+            program: Program<'db>,
+            left: Type<'db>,
+            op: RichCompareOperator,
+            right: Type<'db>,
+            policy: MemberLookupPolicy,
+        ) -> Option<Type<'db>> {
+            Type::try_call_rich_comparison_dunder(
+                db,
+                &ProgramEnvironment::from_program(program),
+                left,
+                right,
+                op.dunder(),
+                op.reflect().dunder(),
+                policy,
+            )
+        }
+
+        call_rich_comparison(db, env.program(db), left, self, right, policy)
+    }
+
     #[must_use]
     const fn dunder(self) -> &'static str {
         match self {
@@ -687,6 +729,27 @@ impl From<MembershipOperator> for ast::CmpOp {
 enum NonIdentityOperator {
     Rich(RichCompareOperator),
     Membership(MembershipOperator),
+}
+
+impl NonIdentityOperator {
+    fn truthiness<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        left: Type<'db>,
+        right: Type<'db>,
+        soundness_policy: ComparisonSoundnessPolicy,
+    ) -> Truthiness {
+        match self {
+            Self::Rich(RichCompareOperator::Eq) => {
+                equality_truthiness(db, env, left, right, soundness_policy)
+            }
+            Self::Rich(RichCompareOperator::Ne) => {
+                inequality_truthiness(db, env, left, right, soundness_policy)
+            }
+            _ => Truthiness::Ambiguous,
+        }
+    }
 }
 
 impl From<NonIdentityOperator> for ast::CmpOp {
@@ -746,17 +809,28 @@ fn fixed_membership_truthiness<'db>(
 ) -> Truthiness {
     let db = context.db();
     let env = context.program_environment();
+    let literals = LiteralMembership::new(db, needle, elements.len());
     let soundness_policy =
         ComparisonSoundnessPolicy::from_analysis_settings(db.analysis_settings(context.file()));
     let mut equality = ContainerElementEqualityEvaluator::new(db, env, soundness_policy);
+    let mut compared = FxHashSet::default();
     let mut truthiness = Truthiness::AlwaysFalse;
     for &element in elements {
-        // It's okay to ignore errors here because Python doesn't call `__bool__`
-        // for different union variants. Instead, this is just for us to
-        // evaluate a possibly truthy value to `false` or `true`.
-        truthiness = truthiness.or(equality
-            .element_truthiness(element, needle)
-            .unwrap_or_else(|error| error.fallback_truthiness()));
+        let matches = match literals
+            .as_ref()
+            .and_then(|set| set.element_truthiness(db, element))
+        {
+            Some(matches) => matches,
+            // Each fallback comparison can walk the entire union. Repeating the
+            // same element type cannot change the result of membership.
+            None if literals.is_some() && !compared.insert(element) => continue,
+            // Python doesn't call `__bool__` for different union variants. We only
+            // need to know whether the comparison can be truthy or falsy here.
+            None => equality
+                .element_truthiness(element, needle)
+                .unwrap_or_else(|error| error.fallback_truthiness()),
+        };
+        truthiness = truthiness.or(matches);
         if truthiness.is_always_true() {
             break;
         }
@@ -818,6 +892,21 @@ fn infer_binary_type_comparison_inner<'db>(
     let db = context.db();
     let env = &context.program_environment();
 
+    if let Some(comparison) = WideLiteralComparison::new(db, env, left, right) {
+        if let NonIdentityOperator::Rich(
+            rich @ (RichCompareOperator::Eq | RichCompareOperator::Ne),
+        ) = op
+        {
+            let truthiness = comparison
+                .truthiness(db, LiteralComparisonKind::Equality)
+                .negate_if(rich == RichCompareOperator::Ne);
+            return Ok(Type::from_truthiness(db, env, truthiness));
+        }
+
+        let (left, right) = comparison.widened_operands(db, env);
+        return infer_binary_type_comparison_inner(context, left, op, right, range, visitor);
+    }
+
     let try_dunder = |policy: MemberLookupPolicy| {
         let rich_comparison = |op| infer_rich_comparison(context, left, right, op, policy);
         let membership_test_comparison = |op, range: TextRange| {
@@ -853,17 +942,13 @@ fn infer_binary_type_comparison_inner<'db>(
         return Ok(Type::from_truthiness(db, env, truthiness));
     }
 
-    let comparison_truthiness = match op {
-        NonIdentityOperator::Rich(RichCompareOperator::Eq) => {
-            equality_truthiness(db, env, left, right, soundness_policy)
+    // An intersection can supply a custom comparison even when another component inherits
+    // `object.__eq__`. Check its return type before using boolean-only simplifications.
+    if !left.is_intersection() && !right.is_intersection() {
+        let comparison_truthiness = op.truthiness(db, env, left, right, soundness_policy);
+        if comparison_truthiness != Truthiness::Ambiguous {
+            return Ok(Type::from_truthiness(db, env, comparison_truthiness));
         }
-        NonIdentityOperator::Rich(RichCompareOperator::Ne) => {
-            inequality_truthiness(db, env, left, right, soundness_policy)
-        }
-        _ => Truthiness::Ambiguous,
-    };
-    if comparison_truthiness != Truthiness::Ambiguous {
-        return Ok(Type::from_truthiness(db, env, comparison_truthiness));
     }
 
     let comparison_result = match (left, right) {
@@ -1275,11 +1360,12 @@ fn infer_binary_type_comparison_inner<'db>(
             Type::KnownInstance(KnownInstanceType::ConstraintSet(right)),
         ) => {
             let constraints = ConstraintSetBuilder::new();
-            let left = constraints.load(db, env, left.constraints(db));
-            let right = constraints.load(db, env, right.constraints(db));
-            let equivalent = left
-                .iff(db, &constraints, right)
-                .is_always_satisfied(db, env);
+            let build = constraints.unlimited();
+            let left = build.load(db, env, left.constraints(db));
+            let right = build.load(db, env, right.constraints(db));
+            let equivalent =
+                left.iff(db, build, right)
+                    .is_always_satisfied(db, env, TypeVarSet::All);
             match op {
                 NonIdentityOperator::Rich(RichCompareOperator::Eq) => {
                     Some(Ok(Type::bool_literal(equivalent)))
@@ -1335,6 +1421,59 @@ fn infer_binary_intersection_type_comparison<'db>(
         };
     }
 
+    let (left, right) = match intersection_on {
+        IntersectionOn::Left => (Type::Intersection(intersection), other),
+        IntersectionOn::Right => (other, Type::Intersection(intersection)),
+    };
+    if matches!(
+        op,
+        NonIdentityOperator::Rich(RichCompareOperator::Eq | RichCompareOperator::Ne)
+    ) {
+        // `Unknown & None` still has only one possible runtime value. Use that fact for
+        // definite equality proofs, but keep the original operands for custom comparisons.
+        let [known_left, known_right] = [left, right].map(|ty| match ty {
+            Type::Intersection(intersection)
+                if intersection.positive(db).iter().any(|ty| ty.is_none(db)) =>
+            {
+                Type::none(db, env)
+            }
+            _ => ty,
+        });
+        if [known_left, known_right] != [left, right]
+            && let truthiness @ (Truthiness::AlwaysTrue | Truthiness::AlwaysFalse) = op.truthiness(
+                db,
+                env,
+                known_left,
+                known_right,
+                ComparisonSoundnessPolicy::CONSERVATIVE,
+            )
+        {
+            return Ok(Type::from_truthiness(db, env, truthiness));
+        }
+    }
+    // Rich comparisons can return arbitrary objects. Use the full receiver to bind `Self`.
+    // A failed call can still succeed via component-specific inference below, such as the
+    // concrete-base fallback for NewTypes of `float`.
+    let rich_result = if let NonIdentityOperator::Rich(rich_op) = op
+        && let Ok(result) =
+            infer_rich_comparison(context, left, right, rich_op, MemberLookupPolicy::default())
+    {
+        // Gradual results such as `bool & Any` still permit boolean simplifications.
+        // Preserve narrower results, including boolean literals and `Never`.
+        if result.top_materialization(db, env) != KnownClass::Bool.to_instance(db, env) {
+            return Ok(result);
+        }
+        let soundness_policy =
+            ComparisonSoundnessPolicy::from_analysis_settings(db.analysis_settings(context.file()));
+        let comparison_truthiness = op.truthiness(db, env, left, right, soundness_policy);
+        if comparison_truthiness != Truthiness::Ambiguous {
+            return Ok(Type::from_truthiness(db, env, comparison_truthiness));
+        }
+        Some(result)
+    } else {
+        None
+    };
+
     // If a comparison yields a definitive true/false answer on a (positive) part
     // of an intersection type, it will also yield a definitive answer on the full
     // intersection type, which is even more specific.
@@ -1355,6 +1494,10 @@ fn infer_binary_intersection_type_comparison<'db>(
         {
             return result;
         }
+    }
+
+    if let Some(result) = rich_result {
+        return Ok(result);
     }
 
     // If none of the simplifications above apply, we still need to return *some*
@@ -1396,8 +1539,6 @@ fn infer_binary_intersection_type_comparison<'db>(
     // we would get a result type `Literal[True]` which is too narrow.
     //
     let mut builder = IntersectionBuilder::new(db, env);
-
-    builder.add_positive_in_place(KnownClass::Bool.to_instance(db, env));
 
     let mut state = State::NoPositiveElements;
 
@@ -1477,34 +1618,26 @@ fn infer_rich_comparison<'db>(
 ) -> Result<Type<'db>, UnsupportedComparisonError<'db>> {
     let db = context.db();
     let env = &context.program_environment();
-    Type::try_call_rich_comparison_dunder(
-        db,
-        env,
-        left,
-        right,
-        op.dunder(),
-        op.reflect().dunder(),
-        policy,
-    )
-    .or_else(|| {
-        // When no appropriate method returns any value other than NotImplemented,
-        // the `==` and `!=` operators will fall back to `is` and `is not`, respectively.
-        // refer to `<https://docs.python.org/3/reference/datamodel.html#object.__eq__>`
-        if matches!(op, RichCompareOperator::Eq | RichCompareOperator::Ne)
-            // This branch implements specific behavior of the `__eq__` and `__ne__` methods
-            // on `object`, so it does not apply if we skip looking up attributes on `object`.
-            && !policy.mro_no_object_fallback()
-        {
-            Some(KnownClass::Bool.to_instance(db, env))
-        } else {
-            None
-        }
-    })
-    .ok_or_else(|| UnsupportedComparisonError {
-        op: op.into(),
-        left_ty: left,
-        right_ty: right,
-    })
+    op.try_call(db, env, left, right, policy)
+        .or_else(|| {
+            // When no appropriate method returns any value other than NotImplemented,
+            // the `==` and `!=` operators will fall back to `is` and `is not`, respectively.
+            // refer to `<https://docs.python.org/3/reference/datamodel.html#object.__eq__>`
+            if matches!(op, RichCompareOperator::Eq | RichCompareOperator::Ne)
+                // This branch implements specific behavior of the `__eq__` and `__ne__` methods
+                // on `object`, so it does not apply if we skip looking up attributes on `object`.
+                && !policy.mro_no_object_fallback()
+            {
+                Some(KnownClass::Bool.to_instance(db, env))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| UnsupportedComparisonError {
+            op: op.into(),
+            left_ty: left,
+            right_ty: right,
+        })
 }
 
 /// Performs a membership test (`in` and `not in`) between two instances and returns the resulting type, or `None` if the test is unsupported.
@@ -1610,6 +1743,8 @@ fn infer_tuple_rich_comparison<'db>(
                     });
 
                 match eq_truthiness {
+                    // Earlier unequal elements can still have completed the comparison.
+                    Truthiness::Uninhabited => return Ok(builder.build()),
                     // - AlwaysTrue : Continue to the next pair for lexicographic comparison
                     Truthiness::AlwaysTrue => continue,
                     // - AlwaysFalse:

@@ -37,6 +37,12 @@ pub trait Db: PythonCoreDb {
     fn dyn_clone(&self) -> Box<dyn Db>;
 }
 
+impl Clone for Box<dyn Db> {
+    fn clone(&self) -> Self {
+        self.as_ref().dyn_clone()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -318,9 +324,7 @@ pub(crate) mod tests {
             };
 
             let program_settings = ProgramSettings {
-                virtual_environment: self
-                    .third_party_packages
-                    .then(|| SystemPathBuf::from("/.venv")),
+                python_environment: Ok(None),
                 python_version: PythonVersionWithSource {
                     version: self.python_version,
                     source: PythonVersionSource::default(),
