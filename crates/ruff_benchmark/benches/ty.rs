@@ -686,6 +686,24 @@ def unmatched(code: Code, text: str) -> str | None:
     benchmark_micro_case(criterion, "ty_micro[str_enum_exclusions]", &code);
 }
 
+/// Compare an enum with the union of strings inferred for its members' values.
+fn benchmark_str_enum_value_comparison(criterion: &mut Criterion) {
+    let mut code = String::from("from enum import StrEnum\n\nclass Code(StrEnum):\n");
+    for index in 0..256 {
+        writeln!(code, "    M{index} = 'm{index}'").unwrap();
+    }
+    code.push_str(
+        "
+def match_code(code: Code, other: Code) -> Code | None:
+    if code == other.value:
+        return code
+    return None
+",
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[str_enum_value_comparison]", &code);
+}
+
 /// Ensure explicit enum-literal unions are compared as value sets, not member pairs.
 fn benchmark_enum_literal_union_comparison(criterion: &mut Criterion) {
     const NUM_ENUM_MEMBERS: usize = 256;
@@ -2063,6 +2081,28 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
         &type_form,
     );
 
+    // Each notification fetches a different event, as in the Stripe SDK.
+    // The call and the await compare the same event classes, all of which inherit from Event[int].
+    let mut notifications = String::from("from typing import Union\nclass Event[T]: ...\n");
+    for index in 0..NUM_CLASSES {
+        writeln!(
+            notifications,
+            "class Event{index}(Event[int]): ...\nclass C{index}:\n    async def fetch(self) -> Event{index}:\n        return Event{index}()"
+        )
+        .ok();
+    }
+    let handlers = (0..NUM_CLASSES).map(|index| format!("C{index}")).join(", ");
+    writeln!(
+        notifications,
+        "async def handle(item: Union[{handlers}]):\n    return await item.fetch()"
+    )
+    .ok();
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[await_coroutine_union_256]",
+        &notifications,
+    );
+
     // Looking up one inherited method binds the same function to each subclass. Building
     // the union of bound methods should avoid caching a comparison for every receiver pair.
     let mut methods = String::from("class Base:\n    def link(self) -> None: ...\n");
@@ -2078,6 +2118,13 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     )
     .ok();
     benchmark_micro_case(criterion, "ty_micro[inherited_method_union_256]", &methods);
+
+    let class_methods = methods.replace("def link(self)", "@classmethod\n    def link(cls)");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[inherited_classmethod_union_256]",
+        &class_methods,
+    );
 
     // A registry can mix a union of model instances with the model classes themselves.
     // Each class object has the same metaclass, unrelated to every instance in the union.
@@ -2276,6 +2323,29 @@ fn benchmark_class_or_pattern_captures(criterion: &mut Criterion) {
             &code,
         );
     }
+}
+
+/// Each case can fail because the pattern fails or because the guard fails.
+/// The resulting intersections share many of the same classes and exclusions.
+/// Returning `x` forces ty to build their union after the final case.
+fn benchmark_guarded_class_match(criterion: &mut Criterion) {
+    const NUM_CASES: usize = 9;
+
+    let mut code = String::from("class Ready: pass\n");
+    for i in 0..NUM_CASES {
+        writeln!(code, "class C{i}: pass").unwrap();
+    }
+    code.push_str("def dispatch(x: object):\n    match x:\n");
+    for i in 0..NUM_CASES {
+        writeln!(
+            code,
+            "        case C{i}() if isinstance(x, Ready): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return x\n");
+
+    benchmark_micro_case(criterion, "ty_micro[guarded_class_match]", &code);
 }
 
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/5187>.
@@ -3248,6 +3318,14 @@ fn benchmark_typeis_narrowing(criterion: &mut Criterion) {
 /// unnarrowed, already-narrowed, and fixed-reachability bindings because each takes a different
 /// path through reachability and narrowing evaluation.
 fn benchmark_repeated_statement_calls(criterion: &mut Criterion) {
+    // Each conditional call rejoins the path that skipped it. Reading the same selector
+    // again should reuse the projection of earlier joins.
+    let mut code = "def emit(value: int) -> None: ...\ndef run(name: str) -> None:\n".to_string();
+    for i in 0..512 {
+        writeln!(code, "    if name == '{i}': emit({i})").ok();
+    }
+    benchmark_micro_case(criterion, "ty_micro[repeated_guarded_calls]", &code);
+
     let cases = [
         (
             "ty_micro[repeated_statement_calls]",
@@ -3632,6 +3710,7 @@ criterion_group!(
     benchmark_narrowed_str_enum_comparison,
     benchmark_optional_str_enum_comparison,
     benchmark_str_enum_exclusions,
+    benchmark_str_enum_value_comparison,
     benchmark_enum_literal_union_comparison,
     benchmark_repeated_str_enum_comparisons,
     benchmark_cross_str_enum_comparison,
@@ -3669,6 +3748,7 @@ criterion_group!(
     benchmark_literal_union_aliases,
     benchmark_large_union_narrowing,
     benchmark_class_or_pattern_captures,
+    benchmark_guarded_class_match,
     benchmark_mapping_class_pattern_fallthrough,
     benchmark_positive_intersection_narrowing,
     benchmark_large_isinstance_narrowing,

@@ -39,10 +39,13 @@
 //! subtype of `str`, so checking one member suffices to remove the entire group. When a type can
 //! distinguish individual literals, we check each member of the group.
 
+mod intersection_index;
+
 use std::convert::Infallible;
 use std::hint::cold_path;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
+use self::intersection_index::IntersectionIndex;
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
 use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
@@ -50,14 +53,15 @@ use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
 use crate::types::visitor::any_over_type;
 use crate::types::{
-    BytesLiteralType, ClassBase, ClassLiteral, ClassType, EnumLiteralType, IntersectionType,
-    KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType, LiteralValueTypeKind,
-    NegativeIntersectionElements, StaticClassLiteral, StringLiteralType, SubclassOfInner,
-    SubclassOfType, Type, TypePair, TypeVarBoundOrConstraints, UnionType,
+    BytesLiteralType, ClassBase, ClassLiteral, ClassType, EnumLiteralType, GenericAlias,
+    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType,
+    LiteralValueTypeKind, NegativeIntersectionElements, StaticClassLiteral, StringLiteralType,
+    SubclassOfInner, SubclassOfType, Type, TypePair, TypeVarBoundOrConstraints, UnionType,
 };
 use crate::{Db, FxIndexSet, FxOrderMap, FxOrderSet, ProgramEnvironment};
 use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
+use salsa::plumbing::AsId;
 use smallvec::SmallVec;
 
 /// The truthiness excluded by a single guard, e.g. `AlwaysFalsy` in `A & ~AlwaysFalsy`.
@@ -137,6 +141,106 @@ fn has_unrelated_nominal_bound<'db>(
         ty.as_nominal_instance()
             .is_some_and(|instance| bound.has_unrelated_class(db, instance))
     })
+}
+
+/// Awaiting a union of coroutines builds unions of their bound `__await__` methods
+/// and then of the returned generators. In each union, unrelated result classes
+/// rule out redundancy. Bound methods compare their receivers, and we compare
+/// two `Generator` protocols nominally. Both bundled classes are covariant in
+/// their third argument.
+struct CovariantReturn<'db> {
+    kind: std::mem::Discriminant<Type<'db>>,
+    origin: StaticClassLiteral<'db>,
+    result: StaticClassLiteral<'db>,
+}
+
+impl<'db> CovariantReturn<'db> {
+    fn of(db: &'db dyn Db, ty: Type<'db>) -> Option<Self> {
+        let (alias, expected) = Self::wrapper(db, ty)?;
+        let origin = alias.origin(db);
+        if !origin.is_known(db, expected) || !origin.file(db).path(db).is_vendored_path() {
+            return None;
+        }
+        Some(Self {
+            kind: std::mem::discriminant(&ty),
+            origin,
+            result: Self::result_class(db, alias)?,
+        })
+    }
+
+    fn rules_out_redundancy(&self, db: &'db dyn Db, other: Type<'db>) -> bool {
+        if self.kind == std::mem::discriminant(&other)
+            && let Some((alias, _)) = Self::wrapper(db, other)
+            && alias.origin(db) == self.origin
+            && let Some(result) = Self::result_class(db, alias)
+        {
+            self.result != result
+                && Self::excludes_ancestor(db, self.result, result)
+                && Self::excludes_ancestor(db, result, self.result)
+        } else {
+            false
+        }
+    }
+
+    fn excludes_ancestor(
+        db: &'db dyn Db,
+        result: StaticClassLiteral<'db>,
+        target: StaticClassLiteral<'db>,
+    ) -> bool {
+        // The coroutine, bound method and generator unions compare the same result classes.
+        // Resolve their generic bases once, even when we build the unions in different orders.
+        #[salsa::tracked(returns(as_deref), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        fn coroutine_result_ancestors<'db>(
+            db: &'db dyn Db,
+            result: StaticClassLiteral<'db>,
+        ) -> Option<Box<[StaticClassLiteral<'db>]>> {
+            let bases = result.try_mro_ancestors(db, None).ok()?;
+            let mut ancestors = Vec::with_capacity(bases.len());
+            for base in bases {
+                match base {
+                    ClassBase::Class(class) => {
+                        if let Some(literal) = class.static_class_literal(db) {
+                            ancestors.push(literal);
+                        }
+                    }
+                    ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
+                        return None;
+                    }
+                    ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => {}
+                }
+            }
+            ancestors.sort_unstable_by_key(AsId::as_id);
+            Some(ancestors.into_boxed_slice())
+        }
+
+        coroutine_result_ancestors(db, result).is_some_and(|ancestors| {
+            ancestors
+                .binary_search_by_key(&target.as_id(), AsId::as_id)
+                .is_err()
+        })
+    }
+
+    fn wrapper(db: &'db dyn Db, ty: Type<'db>) -> Option<(GenericAlias<'db>, KnownClass)> {
+        let (instance, expected) = match ty {
+            Type::NominalInstance(instance) => (instance, KnownClass::CoroutineType),
+            Type::BoundMethod(method) => (
+                method.self_instance(db).as_nominal_instance()?,
+                KnownClass::CoroutineType,
+            ),
+            Type::ProtocolInstance(protocol) if protocol.materialization_kind(db).is_none() => {
+                (protocol.nominal_origin_instance(db)?, KnownClass::Generator)
+            }
+            _ => return None,
+        };
+        Some((instance.ordinary_class(db)?.into_generic_alias()?, expected))
+    }
+
+    fn result_class(db: &'db dyn Db, alias: GenericAlias<'db>) -> Option<StaticClassLiteral<'db>> {
+        let [_, _, result] = alias.specialization(db).types(db) else {
+            return None;
+        };
+        result.as_nominal_instance()?.class_for_redundancy(db)
+    }
 }
 
 /// Fold `(T & ~A) | (T & ~B)` to `T` when `A` and `B` are disjoint.
@@ -725,8 +829,16 @@ struct LiteralChecks<'db> {
     candidates: SmallVec<[usize; 4]>,
 }
 
+/// A run of intersections can follow a prefix of e.g. nominal instances.
+/// Later insertions can use either index. Moving members invalidates both.
+#[derive(Clone, Default)]
+struct UnionChecks<'db> {
+    prefix: Option<PrefixChecks<'db>>,
+    intersections: Option<Box<IntersectionIndex>>,
+}
+
 #[derive(Clone)]
-enum UnionChecks<'db> {
+enum PrefixChecks<'db> {
     Literals(LiteralChecks<'db>),
     Members(MemberChecks<'db>),
 }
@@ -764,14 +876,59 @@ impl<'db> MemberKey<'db> {
     }
 }
 
-/// Remember the first position of each key. We can skip everything before the
-/// earliest matching key. Appends leave the index valid, but moving or replacing
-/// a member invalidates it.
+/// Remember the first position of each key in a contiguous run of union members.
+/// Appends leave the index valid, but moving or replacing a member invalidates it.
+#[derive(Clone)]
+struct IndexedRun<K> {
+    first: FxHashMap<K, usize>,
+    range: Range<usize>,
+}
+
+impl<K> Default for IndexedRun<K> {
+    fn default() -> Self {
+        Self {
+            first: FxHashMap::default(),
+            range: 0..0,
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> IndexedRun<K> {
+    /// Index consecutive members with keys around `anchor`. Before the anchor,
+    /// discard runs that end too soon. Once we reach it, stop at the first
+    /// member without a key. Appends must use the same anchor and key function.
+    fn extend<'db>(
+        &mut self,
+        elements: &[UnionElement<'db>],
+        anchor: usize,
+        mut key: impl FnMut(usize, Type<'db>) -> Option<K>,
+    ) {
+        while let Some(element) = elements.get(self.range.end) {
+            let index = self.range.end;
+            if let UnionElement::Type(ty) = element
+                && let Some(key) = key(index, *ty)
+            {
+                self.first.entry(key).or_insert(index);
+            } else if index < anchor {
+                self.first.clear();
+                self.range.start = index + 1;
+            } else {
+                break;
+            }
+            self.range.end += 1;
+        }
+    }
+
+    /// Resume the ordinary scan at the first match, or just after the run.
+    fn first_candidate(&self, key: K) -> usize {
+        self.first.get(&key).copied().unwrap_or(self.range.end)
+    }
+}
+
 #[derive(Clone)]
 struct MemberChecks<'db> {
     family: std::mem::Discriminant<MemberKey<'db>>,
-    first: FxHashMap<MemberKey<'db>, usize>,
-    checked: usize,
+    index: IndexedRun<MemberKey<'db>>,
     first_instance: Option<usize>,
 }
 
@@ -793,12 +950,7 @@ impl<'db> MemberChecks<'db> {
             .metaclass_instance_type(db, env)
             .as_nominal_instance()?
             .class_for_redundancy(db)?;
-        let lookup = |class| {
-            self.first
-                .get(&MemberKey::Instance(class))
-                .copied()
-                .unwrap_or(self.checked)
-        };
+        let lookup = |class| self.index.first_candidate(MemberKey::Instance(class));
         let mut first = lookup(metaclass);
         for base in metaclass.try_mro_ancestors(db, None).ok()? {
             match base {
@@ -1014,10 +1166,13 @@ impl<'db> UnionBuilder<'db> {
         let mut to_remove = None;
         let mut negated = None;
 
-        let checks = self.checks.as_deref().and_then(|checks| match checks {
-            UnionChecks::Literals(checks) if checks.kind == kind => Some(checks),
-            _ => None,
-        });
+        let checks = self
+            .checks
+            .as_deref()
+            .and_then(|checks| match &checks.prefix {
+                Some(PrefixChecks::Literals(checks)) if checks.kind == kind => Some(checks),
+                _ => None,
+            });
         let checked = checks.map_or(0, |checks| checks.checked);
         let mut covered = checks.is_some_and(|checks| checks.covered);
         let end = if covered {
@@ -1096,19 +1251,20 @@ impl<'db> UnionBuilder<'db> {
         }
 
         if next > checked {
-            if let Some(UnionChecks::Literals(checks)) = self.checks.as_deref_mut()
+            let prefix = &mut self.checks.get_or_insert_default().prefix;
+            if let Some(PrefixChecks::Literals(checks)) = prefix
                 && checks.kind == kind
             {
                 checks.candidates.extend(additional);
                 checks.checked = next;
                 checks.covered = covered;
             } else {
-                self.checks = Some(Box::new(UnionChecks::Literals(LiteralChecks {
+                *prefix = Some(PrefixChecks::Literals(LiteralChecks {
                     kind,
                     checked: next,
                     covered,
                     candidates: additional,
-                })));
+                }));
             }
         }
         if covered {
@@ -1438,6 +1594,10 @@ impl<'db> UnionBuilder<'db> {
                 // Even when both methods wrap the same function, one can only subsume
                 // the other if its `__self__` type also subsumes the other receiver.
                 match (left.self_instance(db), right.self_instance(db)) {
+                    (Type::ClassLiteral(left), Type::ClassLiteral(right)) => left != right,
+                    (Type::SubclassOf(left), Type::SubclassOf(right)) => {
+                        !self.cycle_recovery && left.has_unrelated_class(db, right)
+                    }
                     (Type::LiteralValue(left), Type::LiteralValue(right)) => {
                         !left.is_literal_string()
                             && !right.is_literal_string()
@@ -1453,48 +1613,65 @@ impl<'db> UnionBuilder<'db> {
         }
     }
 
+    /// Return the consecutive members that cannot simplify the incoming type.
+    fn skippable_members(&mut self, ty: Type<'db>) -> Range<usize> {
+        if self.elements.len() < WIDE_UNION {
+            return 0..0;
+        }
+        match ty {
+            Type::Intersection(incoming) => {
+                self.skippable_intersections(incoming).unwrap_or_default()
+            }
+            _ => 0..self.first_prefix_candidate(ty),
+        }
+    }
+
     /// Skip the prefix whose members cannot simplify the incoming type.
-    /// Small unions are cheaper to scan directly.
-    fn first_candidate(&mut self, ty: Type<'db>) -> usize {
+    fn first_prefix_candidate(&mut self, ty: Type<'db>) -> usize {
         let Some(key) = MemberKey::of(self.db, ty) else {
             return 0;
         };
         let family = std::mem::discriminant(&key);
-        if self.checks.is_none() {
+        if self
+            .checks
+            .as_ref()
+            .is_none_or(|checks| checks.prefix.is_none())
+        {
             let UnionElement::Type(first) = self.elements[0] else {
                 return 0;
             };
             if key.prefix_key(self.db, first).is_none() {
                 return 0;
             }
-            self.checks = Some(Box::new(UnionChecks::Members(MemberChecks {
-                family,
-                first: FxHashMap::default(),
-                checked: 0,
-                first_instance: None,
-            })));
+            self.checks.get_or_insert_default().prefix =
+                Some(PrefixChecks::Members(MemberChecks {
+                    family,
+                    index: IndexedRun::default(),
+                    first_instance: None,
+                }));
         }
-        let Some(UnionChecks::Members(checks)) = self.checks.as_deref_mut() else {
+        let Some(PrefixChecks::Members(checks)) = self
+            .checks
+            .as_mut()
+            .and_then(|checks| checks.prefix.as_mut())
+        else {
             return 0;
         };
         if checks.family != family {
             return 0;
         }
-        while let Some(UnionElement::Type(existing)) = self.elements.get(checks.checked) {
-            let Some(existing) = key.prefix_key(self.db, *existing) else {
-                break;
-            };
+        checks.index.extend(&self.elements, 0, |index, ty| {
+            let existing = key.prefix_key(self.db, ty)?;
             if matches!(existing, MemberKey::Instance(_)) {
                 // During cycle recovery, avoid querying the incoming class's metaclass.
                 if self.cycle_recovery {
-                    break;
+                    return None;
                 }
-                checks.first_instance.get_or_insert(checks.checked);
+                checks.first_instance.get_or_insert(index);
             }
-            checks.first.entry(existing).or_insert(checks.checked);
-            checks.checked += 1;
-        }
-        let first = checks.first.get(&key).copied().unwrap_or(checks.checked);
+            Some(existing)
+        });
+        let first = checks.index.first_candidate(key);
         if let Some(first_instance) = checks.first_instance
             && first_instance < first
             && let MemberKey::Class(class) = key
@@ -1526,15 +1703,13 @@ impl<'db> UnionBuilder<'db> {
         let should_simplify_full = !ty.is_alias_like() && !self.cycle_recovery;
 
         let mut incoming_tuple = None;
+        let mut incoming_return = None;
         let mut ty_negated: Option<Type> = None;
         let mut reductions = UnionReductions::default();
 
-        let start = if self.elements.len() >= WIDE_UNION {
-            self.first_candidate(ty)
-        } else {
-            0
-        };
-        for (i, element) in self.elements.iter().enumerate().skip(start) {
+        let skip = self.skippable_members(ty);
+        for i in (0..skip.start).chain(skip.end..self.elements.len()) {
+            let element = &self.elements[i];
             let UnionElement::Type(element_type) = *element else {
                 match element.reduce_group(
                     db,
@@ -1574,6 +1749,14 @@ impl<'db> UnionBuilder<'db> {
 
             if ty == element_type {
                 return;
+            }
+
+            if should_simplify_full
+                && let Some(result) =
+                    incoming_return.get_or_insert_with(|| CovariantReturn::of(db, ty))
+                && result.rules_out_redundancy(db, element_type)
+            {
+                continue;
             }
 
             // Both represent the same gradual type. Keep the marker so that wrapping this
