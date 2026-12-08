@@ -1641,6 +1641,18 @@ fn benchmark_nested_generic_materialization(criterion: &mut Criterion) {
     }
 }
 
+/// Checking the constructor's bounds searches the same child alias in each container.
+fn benchmark_shared_alias_bounds(criterion: &mut Criterion) {
+    let code = r#"
+        type Node[T] = str | list[T] | dict[str, T] | tuple[T, ...]
+        type Data = Node[Node[Node[Node[Node[Node[Node[Node[Node[str]]]]]]]]]
+
+        def copy(data: dict[str, Data]) -> dict[str, Data]:
+            return dict(data)
+    "#;
+    benchmark_micro_case(criterion, "ty_micro[shared_alias_bounds]", code);
+}
+
 /// Materializing nested callables reuses shared parameter and return types. A recursive leaf
 /// permits reuse after its cycle closes; a cycle through the whole graph also needs reuse while
 /// the cycle is still active. Both cases should avoid exponential work as the nesting grows.
@@ -3118,6 +3130,57 @@ fn benchmark_literal_or_pattern_reachability(criterion: &mut Criterion) {
     );
 }
 
+/// Repeatedly match against the same literal union. The first alternative
+/// excludes `False` from `bool`, and the second removes a string.
+fn benchmark_repeated_literal_narrowing(criterion: &mut Criterion) {
+    let members = (0..256).map(|i| format!("'key{i}'")).join(", ");
+    let mut code = format!("from typing import Literal\n\nKey = Literal[{members}]\n");
+    for i in 0..128 {
+        writeln!(
+            code,
+            "
+def lookup_{i}(key: bool | Key):
+    match key:
+        case 0 | 'key0':
+            return False
+        case other:
+            return other"
+        )
+        .unwrap();
+    }
+    benchmark_micro_case(criterion, "ty_micro[narrow_mixed_literal_union]", &code);
+}
+
+/// Every literal alternative misses the fixed tags but can match the final
+/// `tuple[str, None]`. Each extra row and alternative adds more intersections
+/// that leave the tag unchanged.
+fn benchmark_tuple_literal_pattern_fallthrough(criterion: &mut Criterion) {
+    const SIZE: usize = 64;
+    let rows = (0..SIZE)
+        .map(|i| format!("tuple[Literal[Common, 'tag{i}'], Literal[{i}]]"))
+        .join(", ");
+    let alternatives = (0..SIZE).map(|i| format!("'other{i}'")).join(" | ");
+    let code = format!(
+        "from typing import Literal, Union
+
+Common = Literal['a', 'b', 'c', 'd', 'e', 'f', 'g']
+Row = Union[{rows}, tuple[str, None]]
+
+def lookup(row: Row):
+    match row:
+        case [{alternatives}, _]:
+            return None
+        case rest:
+            return rest
+"
+    );
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[tuple_literal_pattern_fallthrough_64]",
+        &code,
+    );
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4893>.
 ///
 /// Checking for an implicit return requires proving that the two OR patterns cover every member.
@@ -3455,6 +3518,23 @@ fn benchmark_repeated_statement_calls(criterion: &mut Criterion) {
     }
 }
 
+/// Each write adds a member and can raise. Copying the entire place table at
+/// each exception checkpoint would retain a quadratic number of entries.
+fn benchmark_distinct_writes_in_try(criterion: &mut Criterion) {
+    let mut code = String::from(
+        "def convert(row: dict[str, str]) -> dict[str, int] | None:\n    out: dict[str, int] = {}\n    try:\n",
+    );
+    for index in 0..1_600 {
+        writeln!(
+            &mut code,
+            "        out['field_{index}'] = int(row['field_{index}'])"
+        )
+        .ok();
+    }
+    code.push_str("    except ValueError:\n        return None\n    return out\n");
+    benchmark_micro_case(criterion, "ty_micro[distinct_writes_in_try]", &code);
+}
+
 /// Each call adds a reachability constraint for the next statement. Passing an extra argument
 /// forces a diagnostic at every call, so scanning all ranges for each diagnostic is quadratic.
 fn benchmark_diagnostic_range_reachability(criterion: &mut Criterion) {
@@ -3767,6 +3847,7 @@ criterion_group!(
     benchmark_materialized_recursive_protocol_subtyping,
     benchmark_recursive_protocol_materialization_scaling,
     benchmark_nested_generic_materialization,
+    benchmark_shared_alias_bounds,
     benchmark_recursive_callable_materialization,
     benchmark_recursive_protocol_growing_specialization,
     benchmark_recursive_protocol_specialized_receiver,
@@ -3807,6 +3888,8 @@ criterion_group!(
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,
     benchmark_literal_or_pattern_reachability,
+    benchmark_repeated_literal_narrowing,
+    benchmark_tuple_literal_pattern_fallthrough,
     benchmark_enum_or_pattern_exhaustiveness,
     benchmark_tuple_class_pattern_captures,
     benchmark_nested_class_pattern_capture,
@@ -3814,6 +3897,7 @@ criterion_group!(
     benchmark_nested_mapping_pattern_exhaustiveness,
     benchmark_typeis_narrowing,
     benchmark_repeated_statement_calls,
+    benchmark_distinct_writes_in_try,
     benchmark_diagnostic_range_reachability,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,
