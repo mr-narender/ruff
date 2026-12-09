@@ -2971,12 +2971,12 @@ impl<'db> Type<'db> {
         self.is_dynamic() && !self.is_divergent()
     }
 
-    /// Returns `true` if this type is an awaitable that should be awaited before being discarded.
+    /// Returns `true` if this type is an coroutine that should be awaited before being discarded.
     ///
     /// Currently checks for instances of `types.CoroutineType` (returned by `async def` calls).
-    /// Unions are considered awaitable only if every element is awaitable.
-    /// Intersections are considered awaitable if any positive element is awaitable.
-    fn is_awaitable(self, db: &'db dyn Db) -> bool {
+    /// Unions are considered coroutines only if *every* element is a coroutine.
+    /// Intersections are considered awaitable if any positive element is a coroutine.
+    fn is_coroutine(self, db: &'db dyn Db) -> bool {
         match self {
             Type::NominalInstance(instance) => {
                 matches!(instance.known_class(db), Some(KnownClass::CoroutineType))
@@ -2985,12 +2985,12 @@ impl<'db> Type<'db> {
                 let elements = union.elements(db);
                 // Guard against empty unions (`Never`), since `all()` on an empty
                 // iterator returns `true`.
-                !elements.is_empty() && elements.iter().all(|ty| ty.is_awaitable(db))
+                !elements.is_empty() && elements.iter().all(|ty| ty.is_coroutine(db))
             }
             Type::Intersection(intersection) => intersection
                 .positive(db)
                 .iter()
-                .any(|ty| ty.is_awaitable(db)),
+                .any(|ty| ty.is_coroutine(db)),
             _ => false,
         }
     }
@@ -10067,6 +10067,31 @@ impl<'db> Type<'db> {
         } else {
             self
         }
+    }
+
+    /// Returns whether the result of [`Self::apply_specialization`] can depend on the supplied
+    /// type arguments, assuming ordinary substitution without materialization.
+    /// Even when this returns `false`, applying the specialization can still normalize the type.
+    ///
+    /// [`any_over_type`] recursively visits union members, tuple elements, and type arguments.
+    /// For `list[T]`, the visitor follows the instance's generic alias to its argument `T`.
+    /// Finding a type variable anywhere in the type suffices to return `true`, even if it
+    /// belongs to a different generic context. A false positive only prevents us from sharing
+    /// a specialization across expected return types.
+    ///
+    /// Dynamic types and class literals are leaves. We conservatively return `true` for other
+    /// forms, such as function literals whose lazily computed signatures can hide type variables.
+    fn may_depend_on_specialization(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        any_over_type(db, env, self, false, |ty| {
+            !matches!(
+                ty,
+                Type::Dynamic(_)
+                    | Type::ClassLiteral(_)
+                    | Type::Union(_)
+                    | Type::NominalInstance(_)
+                    | Type::GenericAlias(_)
+            )
+        })
     }
 
     /// Applies a specialization to this type, replacing any typevars with the types that they are

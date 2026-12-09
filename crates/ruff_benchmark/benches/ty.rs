@@ -16,13 +16,16 @@ use ruff_benchmark::TestFile;
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
-use ruff_db::system::{InMemorySystem, MemoryFileSystem, SystemPath, SystemPathBuf, TestSystem};
+use ruff_db::system::{
+    DbWithWritableSystem as _, InMemorySystem, MemoryFileSystem, SystemPath, SystemPathBuf,
+    TestSystem,
+};
 use ruff_ranged_value::RangedValue;
 use ty_project::metadata::options::{AnalysisOptions, EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::watch::{ChangeEvent, ChangedKind};
-use ty_project::{CheckMode, Db, ProjectDatabase, ProjectMetadata};
+use ty_project::{CheckMode, Db, ProjectDatabase, ProjectMetadata, SemanticDb as _};
 use ty_python_semantic::lint::Level;
 
 mod ty_shared;
@@ -1231,6 +1234,30 @@ fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
 }
 
+/// Each variant gives `tag` and `kind` a distinct literal type. Using all those types as
+/// contexts for the default would repeat inference of the inner `get` for each variant.
+fn benchmark_typed_dict_nested_get(criterion: &mut Criterion) {
+    const VARIANTS: usize = 32;
+
+    let mut code = "from typing import Literal, TypedDict, Union\n".to_string();
+    for i in 0..VARIANTS {
+        writeln!(code, "class Node{i}(TypedDict, total=False):").ok();
+        writeln!(
+            code,
+            "    tag: Literal[{i}]\n    kind: Literal[{i}]\n    metadata: dict[str, object]"
+        )
+        .ok();
+    }
+    let variants = (0..VARIANTS)
+        .map(|i| format!("Node{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(code, "Schema = Union[{variants}]").ok();
+    code.push_str("def metadata(child: Schema, parent: Schema):\n");
+    code.push_str("    return child.get('metadata', parent.get('metadata', {}))\n");
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_nested_get]", &code);
+}
+
 /// Regression benchmarks for ty#4269: recursive protocol inference and assignment diagnostics.
 ///
 /// Explicit receiver annotations can repeatedly expand inherited recursive protocol members
@@ -2191,6 +2218,21 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     .ok();
     benchmark_micro_case(criterion, "ty_micro[class_and_instance_union_256]", &mixed);
 
+    // Each class method returns an instance of its receiver class. To rule out one model
+    // as the expected return type for the whole call, it suffices to check a sibling.
+    let mut factories = String::from(
+        "from typing import Union\nclass Model:\n    @classmethod\n    def parse[M: Model](cls: type[M], data: str) -> M: return cls()\n",
+    );
+    for index in 0..NUM_CLASSES {
+        writeln!(factories, "class C{index}(Model): ...").ok();
+    }
+    writeln!(
+        factories,
+        "Models = Union[{classes}]\ndef parse(cls: type[Models], data: str) -> Models:\n    return cls.parse(data)"
+    )
+    .ok();
+    benchmark_micro_case(criterion, "ty_micro[generic_factory_union_256]", &factories);
+
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
     let mut split = String::from("from typing import Literal\nU1 = Literal[0] | Literal[1]\n");
@@ -2575,6 +2617,27 @@ fn benchmark_replacing_class_exclusions(criterion: &mut Criterion) {
     }
     code.push_str("    return x\n");
     benchmark_micro_case(criterion, "ty_micro[replacing_class_exclusions]", &code);
+}
+
+const NUM_INDEPENDENT_GUARD_PAIRS: usize = 9;
+
+/// At least one attribute is missing from each pair on the fallthrough path.
+/// Enumerating which attribute is missing doubles the alternatives at each check.
+fn benchmark_independent_attribute_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(x: object):\n");
+    for i in 0..NUM_INDEPENDENT_GUARD_PAIRS {
+        writeln!(
+            code,
+            "    if hasattr(x, 'a{i}') and hasattr(x, 'b{i}'): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return x\n");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[independent_attribute_exclusions]",
+        &code,
+    );
 }
 
 const NUM_LITERAL_FALLTHROUGH_ARMS: usize = 40;
@@ -3652,6 +3715,33 @@ fn benchmark_repeated_narrowed_assignments(criterion: &mut Criterion) {
     }
 }
 
+/// Benchmark folding a function with a long dictionary default, as in
+/// <https://github.com/psf/black/issues/3627>.
+/// The signature spans multiple lines so the folding visitor doesn't skip the entire
+/// statement. The visitor considers each string literal for folding. Since all the
+/// keys share a line, scanning back to its start for each key would take quadratic time.
+fn benchmark_folding_ranges_long_dict_default(criterion: &mut Criterion) {
+    setup_rayon();
+    criterion.bench_function("ty_micro[folding_ranges_long_dict_default]", |b| {
+        let mut source = String::from("def match_words(\n    ranks={'words': {");
+        for i in 0..4_000 {
+            write!(source, "'word{i}': {i}, ").unwrap();
+        }
+        source.push_str("}},\n): ...\n");
+
+        let metadata = ProjectMetadata::new("folding-benchmark", SystemPathBuf::from("/"));
+        let mut db = ProjectDatabase::fallible(metadata, TestSystem::default()).unwrap();
+        db.write_file("/main.py", source).unwrap();
+        let file = system_path_to_file(&db, "/main.py").unwrap();
+        let file = db.program_file(file).python_file(&db);
+
+        let folds = || ty_ide::folding_ranges(&db, file, None);
+        // Warm the parse cache. Only the function definition should fold.
+        assert_eq!(folds().len(), 1);
+        b.iter(folds);
+    });
+}
+
 struct PreparedProject<'a> {
     project: InstalledProject<'a>,
     fs: MemoryFileSystem,
@@ -3839,6 +3929,7 @@ criterion_group!(
     benchmark_many_protocol_members_mismatch,
     benchmark_typed_dict_copy_with_overrides,
     benchmark_typed_dict_get_many_groups,
+    benchmark_typed_dict_nested_get,
     benchmark_inherited_recursive_protocol,
     benchmark_nested_generic_constructor_arguments,
     benchmark_generic_list_arguments,
@@ -3874,6 +3965,7 @@ criterion_group!(
     benchmark_class_pattern_fallthrough,
     benchmark_generic_class_pattern_fallthrough,
     benchmark_replacing_class_exclusions,
+    benchmark_independent_attribute_exclusions,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_returning_match_cases,
@@ -3901,6 +3993,7 @@ criterion_group!(
     benchmark_diagnostic_range_reachability,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,
+    benchmark_folding_ranges_long_dict_default,
 );
 criterion_group!(project, anyio, attrs, hydra, datetype);
 criterion_main!(check_file, micro, project);
