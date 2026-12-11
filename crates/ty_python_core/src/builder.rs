@@ -809,7 +809,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let Some(snapshots) = self.lazy_snapshots.get(name) else {
             return;
         };
-        for &(key, snapshot_id) in snapshots {
+        // Scope IDs are assigned on entry, and snapshots are appended on exit. While
+        // the current scope is open, snapshots from its descendants form a suffix.
+        // Earlier snapshots can't see a binding in this scope.
+        let start = snapshots.partition_point(|(key, _)| key.nested_scope < current_scope);
+        for &(key, snapshot_id) in &snapshots[start..] {
             // A binding between the snapshot and this scope shadows the reassignment.
             let first_binding =
                 self.visible_ancestor_scopes(key.enclosing_scope)
@@ -5746,33 +5750,9 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
             return;
         }
 
-        if let ast::Pattern::MatchStar(ast::PatternMatchStar {
-            name: Some(name),
-            range: _,
-            node_index: _,
-        }) = pattern
-        {
-            let symbol = self.add_symbol(name.id().clone());
-            let state = self.current_match_case.as_ref().unwrap();
-            self.add_definition(
-                symbol.into(),
-                MatchPatternDefinitionNodeRef {
-                    pattern: state.pattern,
-                    identifier: name,
-                    predicate: state.predicate,
-                },
-            );
-        }
-
         walk_pattern(self, pattern);
 
-        if let ast::Pattern::MatchAs(ast::PatternMatchAs {
-            name: Some(name), ..
-        })
-        | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-            rest: Some(name), ..
-        }) = pattern
-        {
+        if let Some(name) = pattern.capture_name() {
             let symbol = self.add_symbol(name.id().clone());
             let state = self.current_match_case.as_ref().unwrap();
             self.add_definition(
