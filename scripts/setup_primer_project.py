@@ -4,30 +4,22 @@
 # requires-python = ">=3.11"
 # dependencies = ["mypy-primer"]
 #
-# [tool.ty.rules]
-# truthiness-test-of-none-union = "warn"
-# blanket-ignore-comment = "warn"
-# missing-type-argument = "warn"
-# possibly-unresolved-reference = "warn"
-# unsound-return-statement = "warn"
-# unsound-yield = "warn"
-# unsupported-dynamic-base = "warn"
-# division-by-zero = "warn"
-# dynamic-function-decorator-return = "warn"
-# unsound-assignment = "warn"
-# redundant-condition-strict = "warn"
-# disjoint-cast = "warn"
-# missing-direct-dependency = "warn"
-#
 # [tool.uv]
 # no-build = true
 # no-binary-package = ["mypy-primer"]
-# build-constraint-dependencies = ["setuptools==84.0.0"]
+# build-constraint-dependencies = [
+#     { requirement = "setuptools==84.0.0", hashes = [
+#         "sha256:51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670",
+#         "sha256:f4695c21257f0d9b537ec2692c941d02ee143b7cc1276941349a546573b2ef73",
+#     ] },
+# ]
 # # This is the default for ad hoc use. Historical ecosystem reproduction must
 # # bypass the adjacent lock and select ecosystem-analyzer's exact mypy-primer
 # # revision and project Python version, as shown in the module docstring.
 # # `exclude-newer` still constrains mypy-primer's registry dependencies.
 # exclude-newer = "P7D"
+# require-build-hashes = true
+# preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
 #
 # [tool.uv.sources]
 # # Keep the script's lockfile in sync with the mypy-primer pin in the project's uv.lock file
@@ -53,6 +45,7 @@ from typing import NoReturn
 
 from mypy_primer.model import Project
 from mypy_primer.projects import get_projects
+from mypy_primer.utils import remove_uv_version_requirement
 
 
 def find_project(name: str) -> Project:
@@ -181,6 +174,17 @@ def main() -> None:
         if not args.full_history:
             message += "If the server rejects shallow fetches, retry in a fresh directory with --full-history.\n"
         parser.exit(1, message)
+
+    # The project's `required-version` may exclude the version of uv pinned in CI.
+    # check that these paths do not point outside the project directory
+    # prior to calling `remove_uv_version_requirements()`. This could be
+    # possible via symlinks, for example.
+    for name in ("pyproject.toml", "uv.toml"):
+        path = target_dir / name
+        if not path.resolve().is_relative_to(target_dir):
+            parser.error(f"{path} points outside the project checkout")
+
+    remove_uv_version_requirement(target_dir)
 
     # Create venv (matching primer's Venv.make_venv())
     venv_dir = target_dir / ".venv"
