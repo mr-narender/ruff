@@ -530,7 +530,7 @@ impl<'db> CompletionBuilder<'db> {
             .or_else(|| self.ty.and_then(|ty| completion_kind_from_type(db, ty)));
         let relevance = Relevance::new(db, program_file, collection_context, query, &self);
         let (label, insert, insert_text_format, command) =
-            if collection_context.should_complete_callable_parentheses(kind) {
+            if collection_context.should_complete_callable_parentheses(db, kind, self.ty) {
                 let label = self.insert.unwrap_or_else(|| self.name.clone());
                 if collection_context.capabilities.snippets {
                     let insert = compact_str::format_compact!("{label}($0)");
@@ -1762,12 +1762,24 @@ impl<'db> CollectionContext<'db> {
         false
     }
 
-    fn should_complete_callable_parentheses(&self, kind: Option<CompletionKind>) -> bool {
+    fn should_complete_callable_parentheses(
+        &self,
+        db: &'db dyn Db,
+        kind: Option<CompletionKind>,
+        ty: Option<Type<'db>>,
+    ) -> bool {
         match kind {
             Some(CompletionKind::Function | CompletionKind::Method) => {
                 self.complete_function_and_method_parentheses
             }
-            Some(CompletionKind::Class) => self.complete_class_parentheses,
+            Some(CompletionKind::Class) => {
+                // Prefer member access when an enum has known members. An empty enum
+                // can instead be called to create a new enum class.
+                self.complete_class_parentheses
+                    && !ty
+                        .and_then(Type::as_class_literal)
+                        .is_some_and(|class| class.has_known_enum_members(db))
+            }
             _ => false,
         }
     }
@@ -2447,30 +2459,9 @@ fn add_unimported_completions<'db>(
 /// The kind of tokens identified under the cursor.
 #[derive(Debug)]
 enum CompletionTargetTokens<'t> {
-    /// A `object.attribute` token form was found, where
-    /// `attribute` may be empty.
-    ///
-    /// This requires an identifier token followed by a dot token.
-    ///
-    /// This is "possibly" an `object.attribute` because
-    /// the object token may not correspond to an object
-    /// or it may correspond to *part* of an object.
-    /// This is resolved when we try to find an overlapping
-    /// AST `ExprAttribute` node later. If we couldn't, then
-    /// this is probably not an `object.attribute`.
-    PossibleObjectDot {
-        /// The token preceding the dot.
-        object: &'t Token,
-        /// The token, if non-empty, following the dot.
-        ///
-        /// For right now, this is only used to determine which
-        /// module in an `import` statement to return submodule
-        /// completions for. But we could use it for other things,
-        /// like only returning completions that start with a prefix
-        /// corresponding to this token.
-        #[expect(dead_code)]
-        attribute: Option<&'t Token>,
-    },
+    /// A dot from a possible `object.attribute` access.
+    /// The attribute name may be missing.
+    PossibleObjectDot { dot: &'t Token },
     /// A token was found under the cursor, but it didn't
     /// match any of our anticipated token patterns.
     Generic { token: &'t Token },
@@ -2482,29 +2473,15 @@ enum CompletionTargetTokens<'t> {
 impl<'t> CompletionTargetTokens<'t> {
     /// Look for the best matching token pattern at the given offset.
     fn find(cursor: &ContextCursor<'t>) -> Option<CompletionTargetTokens<'t>> {
-        static OBJECT_DOT_EMPTY: [TokenKind; 1] = [TokenKind::Dot];
-
         let before = cursor.tokens_before;
         Some(
-            // Our strategy when it comes to `object.attribute` here is
-            // to look for the `.` and then take the token immediately
-            // preceding it. Later, we look for an `ExprAttribute` AST
-            // node that overlaps (even partially) with this token. And
-            // that's the object we try to complete attributes for.
-            if let Some([_dot]) = token_suffix_by_kinds(before, OBJECT_DOT_EMPTY) {
-                let object = before[..before.len() - 1].last()?;
-                CompletionTargetTokens::PossibleObjectDot {
-                    object,
-                    attribute: None,
-                }
-            } else if let [.., object, dot, attribute] = before
+            if let Some([dot]) = token_suffix_by_kinds(before, [TokenKind::Dot]) {
+                CompletionTargetTokens::PossibleObjectDot { dot }
+            } else if let [.., dot, attribute] = before
                 && dot.kind() == TokenKind::Dot
                 && is_name_like_token(attribute)
             {
-                CompletionTargetTokens::PossibleObjectDot {
-                    object,
-                    attribute: Some(attribute),
-                }
+                CompletionTargetTokens::PossibleObjectDot { dot }
             } else if let Some([_]) = token_suffix_by_kinds(before, [TokenKind::Float]) {
                 // If we're writing a `float`, then we should
                 // specifically not offer completions. This wouldn't
@@ -2531,35 +2508,11 @@ impl<'t> CompletionTargetTokens<'t> {
 
     /// Returns a corresponding AST node for these tokens.
     ///
-    /// `offset` should be the offset of the cursor.
-    ///
     /// If no plausible AST node could be found, then `None` is returned.
     fn ast(&self, cursor: &ContextCursor<'t>) -> Option<CompletionTargetAst<'t>> {
         match *self {
-            CompletionTargetTokens::PossibleObjectDot { object, .. } => {
-                let covering_node = cursor
-                    .covering_node(object.range())
-                    .find_last(|node| {
-                        // We require that the end of the node range not
-                        // exceed the cursor offset. This avoids selecting
-                        // a node "too high" in the AST in cases where
-                        // completions are requested in the middle of an
-                        // expression. e.g., `foo.<CURSOR>.bar`.
-                        if node.is_expr_attribute() {
-                            return node.range().end() <= cursor.offset;
-                        }
-                        // For import statements though, they can't be
-                        // nested, so we don't care as much about the
-                        // cursor being strictly after the statement.
-                        // And indeed, sometimes it won't be! e.g.,
-                        //
-                        //   import re, os.p<CURSOR>, zlib
-                        //
-                        // So just return once we find an import.
-                        node.is_stmt_import() || node.is_stmt_import_from()
-                    })
-                    .ok()?;
-                match covering_node.node() {
+            CompletionTargetTokens::PossibleObjectDot { dot } => {
+                match cursor.covering_node(dot.range()).node() {
                     ast::AnyNodeRef::ExprAttribute(expr) => {
                         Some(CompletionTargetAst::ObjectDot { expr })
                     }
@@ -5921,6 +5874,64 @@ Re<CURSOR>
             .build()
             .contains("isdisjoint")
             .not_contains("isinstance");
+    }
+
+    #[test]
+    fn attribute_access_cursor_inside_existing_name() {
+        for (expression, expected) in [
+            ("service.client.<CURSOR>call()", "call\nclose"),
+            ("service.client.ca<CURSOR>ll().upper()", "call"),
+        ] {
+            let source = format!(
+                "
+                class Client:
+                    def call(self) -> str: ...
+                    def close(self) -> None: ...
+
+                class Service:
+                    client: Client
+                    cancel: int
+
+                service = Service()
+                {expression}
+                ",
+            );
+            let builder = completion_test_builder(&source)
+                .skip_auto_import()
+                .skip_dunders();
+
+            let completions = builder.build();
+
+            assert_eq!(completions.snapshot(), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn attribute_access_cursor_before_following_dot() {
+        for expression in [
+            "service.client<CURSOR>.client_only",
+            "service. <CURSOR>.client_only",
+        ] {
+            let source = format!(
+                "
+                class Client:
+                    client_only: int
+
+                class Service:
+                    client: Client
+
+                service = Service()
+                {expression}
+                ",
+            );
+            let builder = completion_test_builder(&source)
+                .skip_auto_import()
+                .skip_dunders();
+
+            let completions = builder.build();
+
+            assert_eq!(completions.snapshot(), "client", "{expression}");
+        }
     }
 
     #[test]
@@ -10927,6 +10938,84 @@ value = Call<CURSOR>
             builder.skip_auto_import().skip_builtins().build().snapshot(),
             @"CallableType",
         );
+    }
+
+    #[test]
+    fn complete_class_parentheses_enum_subclass_of_subclass() {
+        let builder = completion_test_builder(
+            "\
+from enum import Enum
+
+class Base(Enum):
+    pass
+
+class Mid(Base):
+    pass
+
+class Foo(Mid):
+    C = 'C'
+
+value = Fo<CURSOR>
+",
+        );
+        assert_snapshot!(
+            builder
+                .skip_auto_import()
+                .complete_function_parentheses()
+                .filter(|completion| completion.name == "Foo")
+                .build()
+                .snapshot(),
+            @"Foo",
+        );
+    }
+
+    #[test]
+    fn complete_class_parentheses_str_enum() {
+        let builder = completion_test_builder(
+            "\
+from enum import StrEnum
+
+class Foo(StrEnum):
+    A = 'A'
+
+value = Fo<CURSOR>
+",
+        );
+        assert_snapshot!(
+            builder
+                .skip_auto_import()
+                .complete_function_parentheses()
+                .filter(|completion| completion.name == "Foo")
+                .build()
+                .snapshot(),
+            @"Foo",
+        );
+    }
+
+    #[test]
+    fn empty_enums_complete_with_parentheses() {
+        let builder = completion_test_builder(
+            "
+            from enum import Enum
+
+            class PaletteBase(Enum):
+                pass
+
+            PaletteFactory = Enum('PaletteFactory', [])
+            PaletteMembers = Enum('PaletteMembers', 'RED')
+
+            value = Palette<CURSOR>
+            ",
+        )
+        .skip_auto_import()
+        .skip_builtins()
+        .complete_function_parentheses();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        PaletteBase()
+        PaletteFactory()
+        PaletteMembers
+        ");
     }
 
     #[test]
