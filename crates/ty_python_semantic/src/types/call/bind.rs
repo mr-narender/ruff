@@ -65,7 +65,7 @@ use crate::types::generics::{
     ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
     SpecializationError, TypeVarInference, TypeVarInferenceSolutions, walk_specialization_types,
 };
-use crate::types::infer::{TypeContextKind, original_class_type};
+use crate::types::infer::{ExpectedTypeUse, TypeContextKind, original_class_type};
 use crate::types::known_instance::{
     FieldInstance, InternedConstraintSetSolution, MethodWrapper, MethodWrapperKind,
 };
@@ -7860,20 +7860,13 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
-            // Equal types need no inference and assignability is reflexive in recovery.
-            // Concrete values passed to an untyped parameter cannot constrain a variable.
-            // Keep type variables, aliases and compound types, which can add evidence.
+            // Each call still validates all arguments against its own overloads.
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
-                .filter(|r| {
-                    r.declared_type != r.argument_type
-                        && !(matches!(r.declared_type, Type::Dynamic(_))
-                            && matches!(
-                                r.argument_type,
-                                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
-                            ))
-                })
                 .map(|r| (r.declared_type, r.argument_type))
+                .filter(|&(formal, actual)| {
+                    !generic_context.is_unconstrained_argument(db, self.env, formal, actual)
+                })
                 .collect();
             let context = self.call_expression_tcx;
             // Inferred and preferred contexts produce the same constraints. A validity
@@ -10104,6 +10097,9 @@ impl<'db> Binding<'db> {
     /// Request the shared argument specialization only when this parameter needs it. Unmatched
     /// arguments and parameters that use their type variable's upper bound do not need one.
     ///
+    /// If no specialization of the parameter type can affect inference of the argument,
+    /// retain the original annotation as the lookup key and omit the expected type.
+    ///
     /// This method also handles `ParamSpec` forwarding, where a wrapper argument receives context
     /// from the wrapped callable's parameter.
     ///
@@ -10121,6 +10117,7 @@ impl<'db> Binding<'db> {
         binding: &CallableBinding<'db>,
         arguments_types: &CallArguments<'_, 'db>,
         argument_index: usize,
+        expected_type_use: ExpectedTypeUse,
         call_expression_tcx: TypeContext<'db>,
         cache: &ArgumentContextCache<'db>,
     ) -> Option<ArgumentTypeContext<'db>> {
@@ -10165,6 +10162,17 @@ impl<'db> Binding<'db> {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),
+            ));
+        }
+
+        // Overloads can project different elements from the same unpacked tuple.
+        // They share a lookup key, so preserve the context kind for each projection.
+        if matched_parameter.expected_type.is_none()
+            && !expected_type_use.needs_parameter_type(db, parameter_type)
+        {
+            return Some(ArgumentTypeContext::standard(
+                original_parameter_type,
+                TypeContext::default(),
             ));
         }
 
