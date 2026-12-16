@@ -71,7 +71,7 @@ use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
-use crate::types::signatures::Parameter as SignatureParameter;
+use crate::types::signatures::{Parameter as SignatureParameter, Parameters};
 use crate::types::{
     ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, definition_expression_type,
     extract_fixed_length_iterable_element_types, may_exist_at_runtime,
@@ -833,8 +833,10 @@ impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
     ) -> Option<FixtureRequest<'db>> {
         let signature_parameters = self
             .function_type
-            .last_definition_signature(db)
+            .unmodified_signature_for_definition(db, self.function_definition)
+            .unwrap_or_else(|| self.function_type.last_definition_signature(db))
             .parameters();
+
         let parameter = signature_parameters
             .iter()
             .find(|parameter| parameter.definition() == Some(definition))?;
@@ -856,7 +858,7 @@ impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
             return None;
         }
 
-        if self.is_mock_patch_parameter(db, definition) {
+        if self.is_mock_patch_parameter(db, signature_parameters, definition) {
             return None;
         }
 
@@ -875,14 +877,13 @@ impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
     fn is_mock_patch_parameter(
         &self,
         db: &'db dyn Db,
+        parameters: &Parameters<'db>,
         parameter_definition: Definition<'db>,
     ) -> bool {
         if self.mock_patch_count == 0 {
             return false;
         }
 
-        let signature = self.function_type.last_definition_signature(db);
-        let parameters = signature.parameters();
         let is_source_keyword_parameter = |parameter: &SignatureParameter<'db>| {
             parameter.keyword_name().is_some()
                 // ty applies PEP 484's legacy positional-only convention to leading `__name`
@@ -1389,6 +1390,12 @@ pub(super) fn fixture_declaration<'db>(
     let DefinitionKind::Function(function_ref) = definition.kind(db) else {
         return None;
     };
+
+    // Use the indexed flag to avoid reparsing the file if its AST was cleared after checking.
+    if !function_ref.has_decorators() {
+        return None;
+    }
+
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function_ref.node(&module);
     let first_decorator = &function.decorator_list.first()?.expression;
@@ -1474,18 +1481,7 @@ fn exposures_contributed_by_definition<'db>(
             .collect();
     }
 
-    let kind = definition.kind(db);
-    if !matches!(
-        &kind,
-        DefinitionKind::Function(_) | DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_)
-    ) {
-        return Vec::new();
-    }
-    if !may_exist_at_runtime(db, definition) {
-        return Vec::new();
-    }
-
-    match kind {
+    let exposures = match definition.kind(db) {
         DefinitionKind::Function(_) => {
             let Some(declaration) = fixture_declaration(db, definition) else {
                 return Vec::new();
@@ -1516,8 +1512,16 @@ fn exposures_contributed_by_definition<'db>(
                 symbol_name,
             )
         }
-        _ => Vec::new(),
+        _ => return Vec::new(),
+    };
+
+    // Checking runtime availability can trigger type inference. Only pay that cost for
+    // definitions that expose a fixture.
+    if !exposures.is_empty() && !may_exist_at_runtime(db, definition) {
+        return Vec::new();
     }
+
+    exposures
 }
 
 /// Returns fixture exposures for a stub class member from its runtime source class.
@@ -1935,6 +1939,7 @@ fn end_of_scope_definition<'db>(
 #[cfg(test)]
 mod tests {
     use insta::assert_snapshot;
+    use itertools::Itertools;
     use ruff_db::diagnostic::render::{FullRenderer, Renderer};
     use ruff_db::diagnostic::{
         Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, SubDiagnostic,
@@ -2904,8 +2909,7 @@ class TestExample(Base):
 
         let fixture = test.function_definition("/src/fixtures.py", "implementation");
         let stub = test.global_definition("/src/fixtures.pyi", "implementation");
-        let stub_exposures = fixture_exposures_for_definition(&test.db, stub);
-        assert_single_exposure(&stub_exposures, "public_name", stub, fixture, None);
+        assert_single_exposure(&test.db, "public_name", stub, fixture, None);
     }
 
     #[test]
@@ -4291,25 +4295,16 @@ def test_use(helper): ...
         let alias = test.global_definition("/src/reexports.py", "helper");
         let imported_alias = test.global_definition("/src/test_example.py", "helper");
 
-        let fixture_exposures = fixture_exposures_for_definition(&test.db, fixture);
-        let fixture_exposure =
-            assert_single_exposure(&fixture_exposures, "resource", fixture, fixture, None);
+        let fixture_exposure = assert_single_exposure(&test.db, "resource", fixture, fixture, None);
         assert_eq!(
             fixture_exposure.name_source(&test.db),
             FixtureNameSource::Binding(fixture)
         );
 
-        let alias_exposures = fixture_exposures_for_definition(&test.db, alias);
-        assert_single_exposure(&alias_exposures, "helper", alias, fixture, Some(fixture));
+        assert_single_exposure(&test.db, "helper", alias, fixture, Some(fixture));
 
-        let imported_exposures = fixture_exposures_for_definition(&test.db, imported_alias);
-        assert_single_exposure(
-            &imported_exposures,
-            "helper",
-            imported_alias,
-            fixture,
-            Some(alias),
-        );
+        let imported_exposure =
+            assert_single_exposure(&test.db, "helper", imported_alias, fixture, Some(alias));
 
         let test_use = test.function("test_use");
         let request = test_use.parameter_definition("helper");
@@ -4318,7 +4313,7 @@ def test_use(helper): ...
             panic!("fixture request should have one binding");
         };
         assert_eq!(binding.fixture(), fixture);
-        assert_eq!(binding.exposures(), imported_exposures);
+        assert_eq!(binding.exposures(), [imported_exposure]);
     }
 
     #[test]
@@ -4348,9 +4343,8 @@ def test_use(resource): ...
 
         let fixture = test.function_definition("/src/fixtures.py", "implementation");
         let alias = test.global_definition("/src/test_example.py", "helper");
-        let alias_exposures = fixture_exposures_for_definition(&test.db, alias);
         let alias_exposure =
-            assert_single_exposure(&alias_exposures, "resource", alias, fixture, Some(fixture));
+            assert_single_exposure(&test.db, "resource", alias, fixture, Some(fixture));
 
         let FixtureNameSource::Explicit {
             fixture: declaring_fixture,
@@ -4369,7 +4363,7 @@ def test_use(resource): ...
         let [binding] = bindings else {
             panic!("explicit fixture request should have one binding");
         };
-        assert_eq!(binding.exposures(), alias_exposures);
+        assert_eq!(binding.exposures(), [alias_exposure]);
     }
 
     #[test]
@@ -4552,16 +4546,18 @@ resource = None
         }
     }
 
-    fn assert_single_exposure<'a, 'db>(
-        exposures: &'a [FixtureExposure<'db>],
+    #[track_caller]
+    fn assert_single_exposure<'db>(
+        db: &'db TestDb,
         name: &str,
         local_binding: Definition<'db>,
         fixture: Definition<'db>,
         source_binding: Option<Definition<'db>>,
-    ) -> &'a FixtureExposure<'db> {
-        let [exposure] = exposures else {
-            panic!("expected exactly one fixture exposure, got {exposures:#?}");
-        };
+    ) -> FixtureExposure<'db> {
+        let exposure = fixture_exposures_for_definition(db, local_binding)
+            .into_iter()
+            .exactly_one()
+            .expect("expected exactly one fixture exposure");
         assert_eq!(exposure.name(), name);
         assert_eq!(exposure.local_binding(), local_binding);
         assert_eq!(exposure.fixture(), fixture);
