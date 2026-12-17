@@ -3988,7 +3988,7 @@ mod tests {
             .place
             .expect_type()
             .expect_class_literal();
-        let enum_literal = enum_member_literals(db, safe_uuid_class, None)
+        let enum_literal = enum_member_literals(db, safe_uuid_class)
             .expect("SafeUUID is an enum")
             .next()
             .expect("SafeUUID has members");
@@ -4161,11 +4161,11 @@ mod tests {
         let int = KnownClass::Int.to_instance(&db, &env);
         let first = Type::heterogeneous_tuple(&db, &env, [Type::Never]);
 
-        for (last_element, widened_element) in [(Type::Never, Type::object()), (int, int)] {
+        for last_element in [Type::Never, int] {
             let second = Type::heterogeneous_tuple(&db, &env, [Type::Never, last_element]);
             let result = UnionType::widen_growing_tuples(&db, &env, first, second).unwrap();
 
-            assert_eq!(result, Type::homogeneous_tuple(&db, &env, widened_element));
+            assert_eq!(result, Type::homogeneous_tuple(&db, &env, last_element));
             assert!(first.is_subtype_of(&db, &env, result));
             assert!(second.is_subtype_of(&db, &env, result));
         }
@@ -4628,7 +4628,7 @@ mod tests {
             .ignore_possibly_undefined()
             .unwrap();
 
-        let literals = enum_member_literals(db, safe_uuid_class.expect_class_literal(), None)
+        let literals = enum_member_literals(db, safe_uuid_class.expect_class_literal())
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(literals.len(), 3);
