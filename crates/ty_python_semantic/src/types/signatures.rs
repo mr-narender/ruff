@@ -226,6 +226,24 @@ impl<'db> CallableSignature<'db> {
         }
     }
 
+    /// Replaces each overload's `*args` annotation when `map` returns a type.
+    pub(super) fn map_variadic_types(
+        &self,
+        mut map: impl FnMut(Type<'db>) -> Option<Type<'db>>,
+    ) -> Self {
+        let mut signature = self.clone();
+
+        for overload in &mut signature.overloads {
+            if let Some((index, args)) = overload.parameters.variadic()
+                && let Some(ty) = map(args.annotated_type())
+            {
+                Arc::make_mut(&mut overload.parameters.data).value[index].annotated_type = ty;
+            }
+        }
+
+        signature
+    }
+
     pub(crate) fn with_inherited_generic_context(
         &self,
         db: &'db dyn Db,
@@ -2719,22 +2737,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let capture = self.paramspec_capture(db, overloads, other);
         let mut contexts = SmallVec::<[GenericContext<'db>; 1]>::new();
         let freshen = |signature: &Signature<'db>| {
-            let Some(mut context) = local_context(signature) else {
+            let Some(context) = local_context(signature) else {
                 return signature.clone();
             };
-            if self.typevar_evaluation == TypeVarEvaluation::LazyForSolver {
-                // Substituting P in Callable[P, R] merges P's binders with the signature's
-                // own binders. The fresh binders already in scope belong to the surrounding
-                // inference and keep their identities through subsequent comparisons.
-                let locals = context.variables(db).filter(|binder| {
-                    !binder.is_fresh(db) || !binder.is_inferable(db, self.inferable)
-                });
-                let Some(locals) = GenericContext::try_from_typevar_instances(db, self.env, locals)
-                else {
-                    return signature.clone();
-                };
-                context = locals;
-            }
             let freshening = capture.or_else(|| {
                 // Check for collisions with earlier overloads before interning the combined scope.
                 let preceding = contexts.iter().flat_map(|context| context.variables(db));

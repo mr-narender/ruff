@@ -166,6 +166,9 @@ fn handle_enclosed_comment<'a>(
         AnyNodeRef::Parameters(_) => handle_parameters_separator_comment(comment, context)
             .or_else(|comment| handle_bracketed_end_of_line_comment(comment, context)),
         AnyNodeRef::Parameter(parameter) => handle_parameter_comment(comment, parameter, context),
+        AnyNodeRef::ParameterWithDefault(item) => {
+            handle_parameter_with_default_comment(comment, item, context)
+        }
         AnyNodeRef::Arguments(_) | AnyNodeRef::TypeParams(_) | AnyNodeRef::PatternArguments(_) => {
             handle_bracketed_end_of_line_comment(comment, context)
         }
@@ -796,6 +799,41 @@ fn handle_parameter_comment<'a>(
         } else {
             CommentPlacement::leading(parameter, comment)
         }
+    } else {
+        CommentPlacement::Default(comment)
+    }
+}
+
+/// Attaches comments before `=` to the parameter and comments after it to the
+/// `ParameterWithDefault` so the formatter can break on either side of `=`.
+///
+/// ```python
+/// def f(
+///     x
+///     # trailing on the parameter
+///     =  # dangling on the parameter with default
+///     (  # leading on the default expression
+///         1
+///     ),
+/// ): ...
+/// ```
+fn handle_parameter_with_default_comment<'a>(
+    comment: DecoratedComment<'a>,
+    item: &'a ast::ParameterWithDefault,
+    context: &CommentPlacementContext,
+) -> CommentPlacement<'a> {
+    if context
+        .tokens_after(&comment)
+        .first()
+        .is_some_and(|token| token.kind() == TokenKind::Equal)
+    {
+        CommentPlacement::trailing(&item.parameter, comment)
+    } else if context
+        .tokens_before(&comment)
+        .last()
+        .is_some_and(|token| token.kind() == TokenKind::Equal)
+    {
+        CommentPlacement::dangling(item, comment)
     } else {
         CommentPlacement::Default(comment)
     }
@@ -1936,18 +1974,22 @@ fn handle_comprehension_comment<'a>(
     comment: DecoratedComment<'a>,
     context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
-    // Before the target, end-of-line comments belong to `async for` or `for`.
-    // Own-line comments already lead the target by default.
+    // End-of-line comments after `async` or `for` belong to the comprehension.
+    // After an opening parenthesis, they lead the target just like own-line comments.
     // ```python
     // [
     //     a
     //     for  # attach as dangling on the comprehension
     //     # leading on b
-    //     b in c
+    //     (  # also leading on b
+    //         b
+    //     ) in c
     // ]
     // ```
     if comment.preceding_node().is_none() {
-        return if comment.line_position().is_end_of_line() {
+        return if comment.line_position().is_end_of_line()
+            && !context.has_open_paren_before(&comment)
+        {
             CommentPlacement::dangling(comment.enclosing_node(), comment)
         } else {
             CommentPlacement::Default(comment)

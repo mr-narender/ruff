@@ -1,6 +1,6 @@
 use crate::ProgramEnvironment;
 use std::borrow::Cow;
-use std::cell::{LazyCell, RefCell};
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::hash::BuildHasher;
 
@@ -3183,17 +3183,26 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 Type::NominalInstance(_) | Type::SubclassOf(_) | Type::Callable(_),
             ) if source.is_object() => self.never(),
 
-            // `object` and `NewType`s based on it can hold instances of any class, so they
-            // aren't subtypes of non-universal protocols. For assignability, still inspect
-            // the actual members because `object()` is commonly used as a `Hashable` sentinel.
-            (Type::NominalInstance(source), Type::ProtocolInstance(_))
-                if source.is_object() && !self.relation.is_assignability() =>
-            {
-                self.never()
-            }
-            (Type::NewTypeInstance(newtype), Type::ProtocolInstance(_))
-                if !self.relation.is_assignability()
-                    && newtype.concrete_base_type(db).is_object() =>
+            // `object` can represent instances of any class, so it isn't a subtype of any
+            // non-universal protocol. For assignability, still inspect the actual members
+            // because `object()` is commonly used as a `Hashable` sentinel.
+            //
+            // Any non-final class can have an unhashable subclass. For now, the only other
+            // classes we special-case for `Hashable` are `Sequence` and `MutableSequence`.
+            // Both inherit `object.__hash__` but share a very common unhashable subtype:
+            // `list`. We can extend this exception as we encounter similar cases.
+            (
+                Type::NominalInstance(_) | Type::NewTypeInstance(_),
+                Type::ProtocolInstance(target),
+            ) if !self.relation.is_assignability()
+                && let Some(class) = source.nominal_class(db, env)
+                && match class.known(db) {
+                    Some(KnownClass::Object) => true,
+                    Some(KnownClass::Sequence | KnownClass::MutableSequence) => {
+                        target.is_hashable(db)
+                    }
+                    _ => false,
+                } =>
             {
                 self.never()
             }
@@ -4766,11 +4775,13 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             (Type::ProtocolInstance(protocol), other)
             | (other, Type::ProtocolInstance(protocol)) => nontrivial_check(self, || {
                 self.with_recursion_guard(db, left, right, || {
-                    // A subclass can supply missing protocol members. Keep `Self` in inherited
-                    // attributes such as `values: list[Self]` free to specialize to that subclass.
+                    // A subclass can supply missing protocol members. Keep `Self` free to
+                    // specialize to that subclass in fields and method returns like `list[Self]`.
+                    // Use the same receiver for overload selection so that an explicit
+                    // `self: Self` annotation still accepts it.
                     // TODO: We check members independently, so we can miss cases where the only
                     // specialization that matches one member cannot satisfy another.
-                    let attribute_receiver = LazyCell::new(|| match other {
+                    let receiver = match other {
                         Type::NominalInstance(instance) => {
                             Type::TypeVar(BoundTypeVarInstance::synthetic_self(
                                 db,
@@ -4780,7 +4791,7 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                             ))
                         }
                         _ => other,
-                    });
+                    };
                     protocol
                         .interface(db)
                         .members(db)
@@ -4788,11 +4799,6 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                             if let Some(context) = self.report_context() {
                                 context.take();
                             }
-                            let receiver = if member.is_method() {
-                                other
-                            } else {
-                                *attribute_receiver
-                            };
                             let result = match receiver.member(db, env, member.name()).place {
                                 Place::Defined(DefinedPlace {
                                     ty: attribute_type, ..
