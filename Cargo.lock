@@ -1964,6 +1964,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",
  "toml_parser",
+ "tracing",
 ]
 
 [[package]]
@@ -3409,6 +3410,7 @@ dependencies = [
  "datatest-stable",
  "insta",
  "itertools 0.15.0",
+ "mdtest",
  "memchr",
  "regex",
  "ruff_cache",
