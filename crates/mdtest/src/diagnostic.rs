@@ -7,7 +7,6 @@ use std::ops::{Deref, Range};
 use ruff_db::Db;
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
 use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig};
-use ruff_db::source::line_index;
 use ruff_diagnostics::Applicability;
 use ruff_python_ast::PythonVersion;
 use ruff_source_file::OneIndexed;
@@ -54,6 +53,7 @@ impl<'db> DiagnosticAssertions<'db> {
         python_version: PythonVersion,
         diagnostics: &[Diagnostic],
     ) {
+        let qualifier = self.options.qualifier;
         let actual_snapshots = match matcher::match_file(
             self.db,
             test_file,
@@ -64,17 +64,15 @@ impl<'db> DiagnosticAssertions<'db> {
             Ok(actual_snapshots) => actual_snapshots,
             Err(failures) => {
                 for (line, messages) in failures.iter() {
-                    cx.failures_at(test_file.source, line, self.options.qualifier, messages);
+                    cx.failures_at(test_file.source, line, qualifier, messages);
                 }
                 return;
             }
         };
 
         let blocks = &test_file.source.code_blocks;
-        let line_index = line_index(self.db, test_file.file);
         for (block, actual_snapshot) in blocks.iter().zip(actual_snapshots) {
             let expected_snapshot = cx.snapshot(block);
-            let mut line = line_index.line_index(block.embedded_start_offset());
             let result = match actual_snapshot {
                 DiagnosticSnapshot::Inactive => continue,
                 DiagnosticSnapshot::Absent => expected_snapshot.assert_absent(),
@@ -85,19 +83,15 @@ impl<'db> DiagnosticAssertions<'db> {
                     let result = expected_snapshot
                         .assert_matches(&self.render(&diagnostics, python_version));
                     // Point a missing snapshot at the first assertion that needs it.
-                    if matches!(result, Err(SnapshotError::Missing(_))) {
-                        line = first_line;
+                    if let Err(error @ SnapshotError::Missing(_)) = result {
+                        cx.fail_at(test_file.source, first_line, qualifier, &error.into());
+                        continue;
                     }
                     result
                 }
             };
             if let Err(error) = result {
-                cx.fail_at(
-                    test_file.source,
-                    line,
-                    self.options.qualifier,
-                    &error.into(),
-                );
+                cx.fail_snapshot(block, qualifier, error);
             }
         }
     }
@@ -107,9 +101,10 @@ impl<'db> DiagnosticAssertions<'db> {
         let rendered = FullRenderer::new(&self.db, &config)
             .display(diagnostics)
             .to_string();
-        // FullRenderer ends with "\n\n". The snapshot has no final blank line,
-        // and the parser strips the newline before the closing fence.
-        let normalized = apply_snapshot_filters(rendered.trim_end_matches('\n'));
+        // FullRenderer leaves a blank line after each diagnostic. Keep the newline
+        // before the closing fence, but drop the final blank line.
+        let rendered = rendered.strip_suffix('\n').unwrap_or(&rendered);
+        let normalized = apply_snapshot_filters(rendered);
         match self.snapshot_filter {
             Some(filter) => filter(&normalized, python_version),
             None => normalized.into_owned(),
@@ -127,12 +122,6 @@ fn diagnostic_display_config(tool_name: &'static str) -> DisplayDiagnosticConfig
     DisplayDiagnosticConfig::new(tool_name)
         .color(false)
         .with_fix_applicability(Applicability::DisplayOnly)
-        // Surrounding context in source annotations can be confusing in mdtests,
-        // since you may get to see context from the *subsequent* code block (all
-        // code blocks are merged into a single file). It also leads to a lot of
-        // duplication in general. So we just set it to zero here for concise
-        // and clear snapshots.
-        .context(0)
 }
 
 fn apply_snapshot_filters(rendered: &str) -> std::borrow::Cow<'_, str> {
