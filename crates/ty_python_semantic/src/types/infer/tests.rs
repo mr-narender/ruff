@@ -525,6 +525,8 @@ fn adding_string_literals_and_literal_string() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Check that ty resolves each PEP 695 type parameter in `f` to a `TypeVar` object with
+// the declared bound, constraints, and default.
 #[test]
 fn pep695_type_params() {
     let mut db = setup_db();
@@ -544,12 +546,14 @@ fn pep695_type_params() {
 
     let env = db.program_environment();
     let check_typevar = |var: &'static str,
-                         display: &'static str,
                          upper_bound: Option<&'static str>,
                          constraints: Option<&[&'static str]>,
                          default: Option<&'static str>| {
         let var_ty = get_symbol(&db, "src/a.py", &["f"], var).expect_type();
-        assert_eq!(var_ty.display(&db, &env).to_string(), display);
+        assert_eq!(
+            var_ty.display(&db, &env).to_string(),
+            format!("<TypeVar instance '{var}'>")
+        );
 
         let expected_name_ty = format!(r#"Literal["{var}"]"#);
         let name_ty = var_ty.member(&db, &env, "__name__").place.expect_type();
@@ -583,14 +587,14 @@ fn pep695_type_params() {
         );
     };
 
-    check_typevar("T", "TypeVar", None, None, None);
-    check_typevar("U", "TypeVar", Some("A"), None, None);
-    check_typevar("V", "TypeVar", None, Some(&["A", "B"]), None);
-    check_typevar("W", "TypeVar", None, None, Some("A"));
-    check_typevar("X", "TypeVar", Some("A"), None, Some("A1"));
+    check_typevar("T", None, None, None);
+    check_typevar("U", Some("A"), None, None);
+    check_typevar("V", None, Some(&["A", "B"]), None);
+    check_typevar("W", None, None, Some("A"));
+    check_typevar("X", Some("A"), None, Some("A1"));
 
     // a typevar with less than two constraints is treated as unconstrained
-    check_typevar("Y", "TypeVar", None, None, None);
+    check_typevar("Y", None, None, None);
 }
 
 #[test]
@@ -2911,7 +2915,7 @@ fn dependency_implicit_instance_attribute() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2939,7 +2943,7 @@ fn dependency_implicit_instance_attribute() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -3013,7 +3017,7 @@ fn dependency_own_instance_member() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -3043,7 +3047,7 @@ fn dependency_own_instance_member() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -3120,7 +3124,7 @@ fn dependency_implicit_class_member() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -3152,7 +3156,7 @@ fn dependency_implicit_class_member() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -3198,7 +3202,7 @@ fn call_type_doesnt_rerun_when_only_callee_changed() -> anyhow::Result<()> {
 
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(foo_call),
         &events,
     );
@@ -3229,7 +3233,7 @@ fn call_type_doesnt_rerun_when_only_callee_changed() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(foo_call),
         &events,
     );

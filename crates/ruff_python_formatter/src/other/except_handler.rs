@@ -1,6 +1,6 @@
 use ruff_formatter::FormatRuleWithOptions;
 use ruff_formatter::write;
-use ruff_python_ast::{ExceptHandlerExceptHandler, Expr, PythonVersion};
+use ruff_python_ast::{ExceptHandler, Expr, PythonVersion};
 
 use crate::expression::expr_tuple::TupleParentheses;
 use crate::expression::maybe_parenthesize_expression;
@@ -9,39 +9,24 @@ use crate::prelude::*;
 use crate::statement::clause::{ClauseHeader, clause};
 use crate::statement::suite::SuiteKind;
 
-#[derive(Copy, Clone, Default)]
-pub(crate) enum ExceptHandlerKind {
-    #[default]
-    Regular,
-    Starred,
-}
-
 #[derive(Default)]
-pub struct FormatExceptHandlerExceptHandler {
-    pub(crate) except_handler_kind: ExceptHandlerKind,
-    pub(crate) last_suite_in_statement: bool,
+pub struct FormatExceptHandler {
+    last_suite_in_statement: bool,
 }
 
-impl FormatRuleWithOptions<ExceptHandlerExceptHandler, PyFormatContext<'_>>
-    for FormatExceptHandlerExceptHandler
-{
-    type Options = FormatExceptHandlerExceptHandler;
+impl FormatRuleWithOptions<ExceptHandler, PyFormatContext<'_>> for FormatExceptHandler {
+    type Options = bool;
 
     fn with_options(mut self, options: Self::Options) -> Self {
-        self.except_handler_kind = options.except_handler_kind;
-        self.last_suite_in_statement = options.last_suite_in_statement;
+        self.last_suite_in_statement = options;
         self
     }
 }
 
-impl FormatNodeRule<ExceptHandlerExceptHandler> for FormatExceptHandlerExceptHandler {
-    fn fmt_fields(
-        &self,
-        item: &ExceptHandlerExceptHandler,
-        f: &mut PyFormatter,
-    ) -> FormatResult<()> {
-        let except_handler_kind = self.except_handler_kind;
-        let ExceptHandlerExceptHandler {
+impl FormatNodeRule<ExceptHandler> for FormatExceptHandler {
+    fn fmt_fields(&self, item: &ExceptHandler, f: &mut PyFormatter) -> FormatResult<()> {
+        let ExceptHandler {
+            is_star,
             range: _,
             node_index: _,
             type_,
@@ -57,16 +42,7 @@ impl FormatNodeRule<ExceptHandlerExceptHandler> for FormatExceptHandlerExceptHan
             [clause(
                 ClauseHeader::ExceptHandler(item),
                 &format_with(|f: &mut PyFormatter| {
-                    write!(
-                        f,
-                        [
-                            token("except"),
-                            match except_handler_kind {
-                                ExceptHandlerKind::Regular => None,
-                                ExceptHandlerKind::Starred => Some(token("*")),
-                            }
-                        ]
-                    )?;
+                    write!(f, [token(if *is_star { "except*" } else { "except" })])?;
 
                     match type_.as_deref() {
                         // For tuples of exception types without an `as` name and on 3.14+, the

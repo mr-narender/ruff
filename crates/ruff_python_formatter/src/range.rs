@@ -414,7 +414,6 @@ impl SourceOrderVisitor<'_> for NarrowRange<'_> {
                 handlers,
                 orelse,
                 finalbody,
-                is_star: _,
                 range: _,
                 node_index: _,
             }) => {
@@ -668,7 +667,7 @@ impl Format<PyFormatContext<'_>> for FormatEnclosingNode<'_> {
             AnyNodeRef::StmtBreak(node) => node.format().fmt(f),
             AnyNodeRef::StmtContinue(node) => node.format().fmt(f),
             AnyNodeRef::StmtIpyEscapeCommand(node) => node.format().fmt(f),
-            AnyNodeRef::ExceptHandlerExceptHandler(node) => node.format().fmt(f),
+            AnyNodeRef::ExceptHandler(node) => node.format().fmt(f),
             AnyNodeRef::MatchCase(node) => node.format().fmt(f),
             AnyNodeRef::Decorator(node) => node.format().fmt(f),
             AnyNodeRef::ElifElseClause(node) => node.format().fmt(f),
@@ -731,9 +730,7 @@ impl Format<PyFormatContext<'_>> for FormatEnclosingNode<'_> {
             | AnyNodeRef::Alias(_)
             | AnyNodeRef::WithItem(_)
             | AnyNodeRef::TypeParams(_)
-            | AnyNodeRef::TypeParamTypeVar(_)
-            | AnyNodeRef::TypeParamTypeVarTuple(_)
-            | AnyNodeRef::TypeParamParamSpec(_)
+            | AnyNodeRef::TypeParam(_)
             | AnyNodeRef::Identifier(_)
             | AnyNodeRef::BytesLiteral(_) => {
                 panic!("Range formatting only supports formatting logical lines")

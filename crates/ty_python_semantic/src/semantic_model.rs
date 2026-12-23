@@ -423,12 +423,12 @@ impl<'db> SemanticModel<'db> {
                     .scope(self.db)
                     .file_scope_id(self.db),
             ),
-            ast::AnyNodeRef::ExceptHandlerExceptHandler(handler) => handler
+            ast::AnyNodeRef::ExceptHandler(handler) => handler
                 .optional_definition(self)
                 .map(|definition| definition.scope(self.db).file_scope_id(self.db))
                 .or_else(|| index.try_expression_scope_id(handler.type_.as_deref()?))
                 .or(Some(FileScopeId::global())),
-            ast::AnyNodeRef::TypeParamTypeVar(var) => {
+            ast::AnyNodeRef::TypeParam(var) => {
                 Some(var.definition(self).scope(self.db).file_scope_id(self.db))
             }
 
@@ -1103,9 +1103,7 @@ impl_binding_has_ty_def!(ast::StmtFunctionDef);
 impl_binding_has_ty_def!(ast::StmtClassDef);
 impl_binding_has_ty_def!(ast::Parameter);
 impl_binding_has_ty_def!(ast::ParameterWithDefault);
-impl_binding_has_ty_def!(ast::TypeParamTypeVar);
-impl_binding_has_ty_def!(ast::TypeParamParamSpec);
-impl_binding_has_ty_def!(ast::TypeParamTypeVarTuple);
+impl_binding_has_ty_def!(ast::TypeParam);
 impl_binding_has_ty_def!(ast::StmtTypeAlias);
 
 impl HasType for ast::Alias {
@@ -1121,7 +1119,7 @@ impl HasType for ast::Alias {
     }
 }
 
-impl HasOptionalDefinition for ast::ExceptHandlerExceptHandler {
+impl HasOptionalDefinition for ast::ExceptHandler {
     fn optional_definition<'db>(&self, model: &SemanticModel<'db>) -> Option<Definition<'db>> {
         self.name.as_ref()?;
 
@@ -1130,7 +1128,7 @@ impl HasOptionalDefinition for ast::ExceptHandlerExceptHandler {
     }
 }
 
-impl HasType for ast::ExceptHandlerExceptHandler {
+impl HasType for ast::ExceptHandler {
     fn inferred_type<'db>(&self, model: &SemanticModel<'db>) -> Option<Type<'db>> {
         let definition = self.optional_definition(model)?;
         Some(binding_type(model.db(), definition))

@@ -19,12 +19,45 @@ This was the only way to create type variables prior to PEP 695/Python 3.12. It 
 in newer Python releases.
 
 ```py
-from typing import TypeVar
+from typing import Annotated, TypeVar
 
 T = TypeVar("T")
 reveal_type(type(T))  # revealed: <class 'TypeVar'>
-reveal_type(T)  # revealed: TypeVar
+reveal_type(T)  # revealed: <TypeVar instance 'T'>
+reveal_type([T])  # revealed: list[TypeVar]
 reveal_type(T.__name__)  # revealed: Literal["T"]
+
+# For types containing `T`, ty's display can differ from Python's `repr()`. The spelling of
+# a union varies by Python version, and `repr(Annotated[T, "hi"])` includes the metadata.
+reveal_type(repr(T | None))  # revealed: str
+reveal_type(repr(Annotated[T, "hi"]))  # revealed: str
+```
+
+### Type variables defined in a class body
+
+A type variable defined in a class body can be used in annotations outside the class through its
+qualified name.
+
+```py
+from typing import Callable, ParamSpec, TypeVar, TypeVarTuple
+
+class Names:
+    T = TypeVar("T")
+    Ts = TypeVarTuple("Ts")
+    P = ParamSpec("P")
+
+def identity(x: Names.T) -> Names.T:
+    return x
+
+def pack(*args: *Names.Ts) -> tuple[*Names.Ts]:
+    return args
+
+def forward(f: Callable[Names.P, None], *args: Names.P.args, **kwargs: Names.P.kwargs) -> None:
+    f(*args, **kwargs)
+
+reveal_type(identity)  # revealed: def identity[T](x: T) -> T
+reveal_type(pack)  # revealed: def pack[*Ts](*args: *Ts) -> tuple[*Ts]
+reveal_type(forward)  # revealed: def forward[**P](f: (**P) -> None, *args: P.args, **kwargs: P.kwargs) -> None
 ```
 
 ### Type variable name as a keyword argument
@@ -408,7 +441,7 @@ from typing import TypeVar
 
 T = TypeVar("T", default=int)
 reveal_type(type(T))  # revealed: <class 'TypeVar'>
-reveal_type(T)  # revealed: TypeVar
+reveal_type(T)  # revealed: <TypeVar instance 'T'>
 reveal_type(T.__default__)  # revealed: int
 reveal_type(T.__bound__)  # revealed: None
 reveal_type(T.__constraints__)  # revealed: tuple[()]
@@ -768,7 +801,7 @@ from typing import TypeVar
 
 T = TypeVar("T", bound=int)
 reveal_type(type(T))  # revealed: <class 'TypeVar'>
-reveal_type(T)  # revealed: TypeVar
+reveal_type(T)  # revealed: <TypeVar instance 'T'>
 reveal_type(T.__bound__)  # revealed: int
 reveal_type(T.__constraints__)  # revealed: tuple[()]
 
@@ -792,7 +825,7 @@ from typing import TypeVar
 
 T = TypeVar("T", int, str)
 reveal_type(type(T))  # revealed: <class 'TypeVar'>
-reveal_type(T)  # revealed: TypeVar
+reveal_type(T)  # revealed: <TypeVar instance 'T'>
 reveal_type(T.__constraints__)  # revealed: tuple[int, str]
 
 S = TypeVar("S")

@@ -4382,7 +4382,22 @@ def function():
             "#,
         );
 
-        assert_snapshot!(test.hover(), @"Hover provided no content");
+        assert_snapshot!(test.hover(), @"
+        <TypeVarTuple instance 'AB'>
+        ---------------------------------------------
+        ```xml
+        <TypeVarTuple instance 'AB'>
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> main.py:2:14
+          |
+        2 | type Alias3[*AB = ()] = tuple[tuple[*AB], tuple[*AB]]
+          |              ^-
+          |              ||
+          |              |Cursor offset
+          |              source
+        ");
     }
 
     #[test]
@@ -6290,6 +6305,8 @@ def function():
         ");
     }
 
+    // Hovering over the declaration shows the TypeVar object. Hovering over an annotation
+    // shows the bound type variable and its variance.
     #[test]
     fn hover_legacy_typevar_variance() {
         let test = hover_test(
@@ -6304,10 +6321,10 @@ def function():
         );
 
         assert_snapshot!(test.hover(), @"
-        TypeVar
+        <TypeVar instance 'T'>
         ---------------------------------------------
-        ```python
-        TypeVar
+        ```xml
+        <TypeVar instance 'T'>
         ```
         ---------------------------------------------
         info[hover]: Hovered content is
@@ -6358,10 +6375,10 @@ def function():
         );
 
         assert_snapshot!(test.hover(), @"
-        TypeVar
+        <TypeVar instance 'T'>
         ---------------------------------------------
-        ```python
-        TypeVar
+        ```xml
+        <TypeVar instance 'T'>
         ```
         ---------------------------------------------
         info[hover]: Hovered content is

@@ -7,8 +7,8 @@ use crate::{
     self as ast, Alias, AnyParameterRef, Arguments, BoolOp, BytesLiteral, CmpOp, Comprehension,
     Decorator, ElifElseClause, ExceptHandler, Expr, ExprContext, FString, FStringPartRef,
     InterpolatedStringElement, Keyword, MatchCase, Operator, Parameter, Parameters, Pattern,
-    PatternArguments, PatternKeyword, Stmt, StringLiteral, TString, TypeParam, TypeParamParamSpec,
-    TypeParamTypeVar, TypeParamTypeVarTuple, TypeParams, UnaryOp, WithItem,
+    PatternArguments, PatternKeyword, Stmt, StringLiteral, TString, TypeParam, TypeParams, UnaryOp,
+    WithItem,
 };
 
 /// A trait for AST visitors. Visits all nodes in the AST recursively in evaluation-order.
@@ -303,7 +303,6 @@ pub fn walk_stmt<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, stmt: &'a Stmt) {
             handlers,
             orelse,
             finalbody,
-            is_star: _,
             range: _,
             node_index: _,
         }) => {
@@ -646,14 +645,10 @@ pub fn walk_except_handler<'a, V: Visitor<'a> + ?Sized>(
     visitor: &mut V,
     except_handler: &'a ExceptHandler,
 ) {
-    match except_handler {
-        ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler { type_, body, .. }) => {
-            if let Some(expr) = type_ {
-                visitor.visit_expr(expr);
-            }
-            visitor.visit_body(body);
-        }
+    if let Some(expr) = &except_handler.type_ {
+        visitor.visit_expr(expr);
     }
+    visitor.visit_body(&except_handler.body);
 }
 
 pub fn walk_arguments<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, arguments: &'a Arguments) {
@@ -706,41 +701,19 @@ pub fn walk_type_params<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, type_param
 }
 
 pub fn walk_type_param<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, type_param: &'a TypeParam) {
-    match type_param {
-        TypeParam::TypeVar(TypeParamTypeVar {
-            bound,
-            default,
-            name: _,
-            range: _,
-            node_index: _,
-        }) => {
-            if let Some(expr) = bound {
-                visitor.visit_expr(expr);
-            }
-            if let Some(expr) = default {
-                visitor.visit_expr(expr);
-            }
-        }
-        TypeParam::TypeVarTuple(TypeParamTypeVarTuple {
-            default,
-            name: _,
-            range: _,
-            node_index: _,
-        }) => {
-            if let Some(expr) = default {
-                visitor.visit_expr(expr);
-            }
-        }
-        TypeParam::ParamSpec(TypeParamParamSpec {
-            default,
-            name: _,
-            range: _,
-            node_index: _,
-        }) => {
-            if let Some(expr) = default {
-                visitor.visit_expr(expr);
-            }
-        }
+    let TypeParam {
+        range: _,
+        node_index: _,
+        kind: _,
+        name: _,
+        bound,
+        default,
+    } = type_param;
+    if let Some(expr) = bound {
+        visitor.visit_expr(expr);
+    }
+    if let Some(expr) = default {
+        visitor.visit_expr(expr);
     }
 }
 

@@ -42,8 +42,8 @@ pub use self::diagnostic::{UNDEFINED_REVEAL, UNRESOLVED_REFERENCE};
 pub(crate) use self::infer::{
     InferredDeclaration, TypeContext, infer_deferred_types, infer_definition_types,
     infer_expression_type, infer_expression_types, infer_predicate_truthiness,
-    infer_same_file_expression_type, infer_scope_types, is_discarded_dict_key_assignment,
-    original_class_type,
+    infer_same_file_expression_type, infer_scope_types, infer_while_entry_truthiness,
+    is_discarded_dict_key_assignment, original_class_type,
 };
 pub use self::infer::{ScopeInference, infer_complete_scope_types};
 use self::infer::{
@@ -88,7 +88,9 @@ use crate::types::diagnostic::{
 };
 pub use crate::types::display::{DisplaySettings, TypeDetail, TypeDisplayDetails};
 pub(crate) use crate::types::enums::{EnumClassLiteral, EnumComplementType, enum_metadata};
-pub(crate) use crate::types::equality::{ComparisonSoundnessPolicy, equality_truthiness};
+pub(crate) use crate::types::equality::{
+    ComparisonSoundnessPolicy, enum_has_distinct_member_equality, equality_truthiness,
+};
 use crate::types::function::{
     DataclassTransformerFlags, DataclassTransformerParams, FunctionDecorators, FunctionSpans,
     FunctionType, KnownFunction, OverloadLiteral,
@@ -4007,11 +4009,16 @@ impl<'db> Type<'db> {
     /// Note that this function tries to promote literals to a more user-friendly form than their
     /// fallback instance type. For example, `def _() -> int` is promoted to `Callable[[], int]`,
     /// as opposed to `FunctionType`.
-    pub(crate) fn promote(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+    fn promote(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         self.apply_type_mapping(
             db,
             env,
-            &TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular),
+            &TypeMapping::Promote(
+                PromotionMode::On,
+                PromotionKind::Regular {
+                    promote_typevars: true,
+                },
+            ),
             TypeContext::default(),
         )
     }
@@ -4046,13 +4053,25 @@ impl<'db> Type<'db> {
         }
     }
 
-    /// Promote a top-level singleton type (like `None`, `EllipsisType`) to `T | Unknown`.
-    pub(crate) fn promote_singletons(
+    /// Promote the inferred type of an attribute, preserving type variables so that
+    /// a qualified name like `Names.T` can be used in an annotation.
+    pub(crate) fn promote_for_attribute(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Type<'db> {
-        self.promote_singletons_impl(db, env)
+        self.apply_type_mapping(
+            db,
+            env,
+            &TypeMapping::Promote(
+                PromotionMode::On,
+                PromotionKind::Regular {
+                    promote_typevars: false,
+                },
+            ),
+            TypeContext::default(),
+        )
+        .promote_singletons_impl(db, env)
     }
 
     /// Promote class literals to the class objects represented by `type[...]`.
@@ -10646,7 +10665,7 @@ impl<'db> Type<'db> {
                 // callable form.
                 if matches!(
                     type_mapping,
-                    TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular)
+                    TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular { .. })
                 ) {
                     function.promote_impl(db, visitor.env)
                 } else {
@@ -10661,7 +10680,7 @@ impl<'db> Type<'db> {
             Type::NominalInstance(instance)
                 if matches!(
                     type_mapping,
-                    TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular)
+                    TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular { .. })
                 ) =>
             {
                 match instance.known_class(db) {
@@ -10837,7 +10856,7 @@ impl<'db> Type<'db> {
                     PromotionMode::On,
                     PromotionKind::ClassLiteralsOnly | PromotionKind::SingletonsOnly,
                 ) => self,
-                TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular) => {
+                TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular { .. }) => {
                     self.promote_impl(db, visitor.env)
                 }
             },
@@ -11359,9 +11378,7 @@ impl<'db> Type<'db> {
             Type::SpecialForm(special_form) => {
                 Type::string_literal(db, special_form.to_compact_string())
             }
-            Type::KnownInstance(known_instance) => {
-                Type::string_literal(db, known_instance.repr(db, env).to_compact_string())
-            }
+            Type::KnownInstance(KnownInstanceType::LiteralStringAlias(_)) => Type::literal_string(),
             ty if ty.is_subtype_of(db, env, Type::literal_string()) => Type::literal_string(),
             Type::Intersection(intersection) => {
                 if let Some(alternatives) = intersection.finite_alternative_union(db, env) {
@@ -11407,9 +11424,7 @@ impl<'db> Type<'db> {
                 _ => KnownClass::Str.to_instance(db, env),
             },
             Type::SpecialForm(special_form) => Type::string_literal(db, &*special_form.to_string()),
-            Type::KnownInstance(known_instance) => {
-                Type::string_literal(db, known_instance.repr(db, env).to_compact_string())
-            }
+            Type::KnownInstance(KnownInstanceType::LiteralStringAlias(_)) => Type::literal_string(),
             // TODO: handle more complex types
             _ => KnownClass::Str.to_instance(db, env),
         }
@@ -12107,7 +12122,7 @@ impl PromotionMode {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub enum PromotionKind {
     /// Default promotion behaviour: recurse into nested types
-    Regular,
+    Regular { promote_typevars: bool },
     /// Promote class literals recursively without promoting other literal types.
     ClassLiteralsOnly,
     /// Singleton-only promotion recursively descends through nominal instances

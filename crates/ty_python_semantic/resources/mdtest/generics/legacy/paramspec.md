@@ -9,7 +9,8 @@ from typing import ParamSpec
 
 P = ParamSpec("P")
 reveal_type(type(P))  # revealed: <class 'ParamSpec'>
-reveal_type(P)  # revealed: ParamSpec
+reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+reveal_type([P])  # revealed: list[ParamSpec]
 reveal_type(P.__name__)  # revealed: Literal["P"]
 ```
 
@@ -116,6 +117,15 @@ error[invalid-explicit-return]: Return type does not match returned value
 11 |     return callback
    |            ^^^^^^^^ expected `(int, /) -> int`, found `(**P@as_unary) -> int`
 info: the first parameter has an incompatible type: `int` is not assignable to `P@as_unary.args`
+```
+
+ty can use the variable name `P` in the diagnostic above. To infer the exact text of `repr(P)` and
+`repr(P.args)`, ty would need to know the name passed to `ParamSpec`. Although `runtime_name()`
+returns `"P"` here, its return annotation tells ty only that the result is a `str`.
+
+```py
+reveal_type(repr(P))  # revealed: str
+reveal_type(repr(P.args))  # revealed: str
 ```
 
 ### Bounds and constraints
@@ -935,6 +945,24 @@ class Foo2:
 
     # error: [invalid-paramspec] "`P.kwargs` is only valid for annotating `**kwargs` function parameters"
     kwargs: P.kwargs
+```
+
+Neither `P.args` nor `P.kwargs` can replace `P` in `Callable[P, None]` or `Concatenate[int, P]`,
+even if we give the component another name.
+
+```py
+from typing import Concatenate
+
+Args = P.args
+Keywords = P.kwargs
+
+def invalid(
+    f: Callable[Args, None],  # error: [invalid-type-form]
+    g: Callable[Concatenate[int, Keywords], None],  # error: [invalid-type-arguments]
+) -> None: ...
+def outer(f: Callable[P, None]) -> None:
+    x: Callable[P.args, None]  # error: [invalid-type-form]
+    y: Callable[Concatenate[int, P.kwargs], None]  # error: [invalid-type-arguments]
 ```
 
 The name of these parameters does not need to be `args` or `kwargs`, it's the annotated type to the

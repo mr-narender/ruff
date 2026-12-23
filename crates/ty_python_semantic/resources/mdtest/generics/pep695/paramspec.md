@@ -12,28 +12,22 @@ python-version = "3.13"
 
 ```py
 def foo1[**P]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type([P])  # revealed: list[ParamSpec]
 ```
 
 ## Bounds and constraints
 
-`ParamSpec`, when defined using the new syntax, does not allow defining bounds or constraints.
-
-TODO: This results in a lot of syntax errors mainly because the AST doesn't accept them in this
-position. The parser could do a better job in recovering from these errors.
+PEP 695 syntax forbids bounds and constraints on a `ParamSpec`. After an invalid bound on `P`, both
+`P` and the following type parameter `T` remain in scope.
 
 <!-- fmt:off -->
 
 ```py
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-def foo[**P: int]() -> None:
-    # error: [invalid-syntax]
-    pass
+# error: [invalid-syntax] "A variadic type parameter cannot have a bound"
+def foo[**P: int, T](value: T) -> None:
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type(value)  # revealed: T@foo
 ```
 
 <!-- fmt:on -->
@@ -44,14 +38,14 @@ The default value for a `ParamSpec` can be either a list of types, `...`, or ano
 
 ```py
 def foo2[**P = ...]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
 
 def foo3[**P = [int, str]]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
 
 def foo4[**P, **Q = P]():
-    reveal_type(P)  # revealed: ParamSpec
-    reveal_type(Q)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type(Q)  # revealed: <ParamSpec instance 'Q'>
 
 # error: [invalid-type-form] "Bare ParamSpec `Q` is not valid in this context"
 def foo5[**Q, **P = [Q]]() -> None:
@@ -407,6 +401,25 @@ class Foo[**P]:
 
     # error: [invalid-paramspec] "`P.kwargs` is only valid for annotating `**kwargs` function parameters"
     kwargs: P.kwargs
+```
+
+Neither `P.args` nor `P.kwargs` can replace `P` in `Callable[P, None]` or `Concatenate[int, P]`,
+even if we give the component another name.
+
+```py
+from typing import Concatenate
+
+def invalid[**P](
+    f: Callable[P.args, None],  # error: [invalid-type-form]
+    g: Callable[Concatenate[int, P.kwargs], None],  # error: [invalid-type-arguments]
+) -> None:
+    Args = P.args
+    Keywords = P.kwargs
+
+    def nested(
+        f: Callable[Args, None],  # error: [invalid-type-form]
+        g: Callable[Concatenate[int, Keywords], None],  # error: [invalid-type-arguments]
+    ) -> None: ...
 ```
 
 The name of these parameters does not need to be `args` or `kwargs`, it's the annotated type to the

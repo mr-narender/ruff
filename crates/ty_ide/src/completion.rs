@@ -1143,7 +1143,7 @@ impl<'m> ContextCursor<'m> {
     ) -> bool {
         is_in_annotation_expression(model, &self.covering_node, self.range)
             || self.covering_node.ancestors().any(|node| match node {
-                ast::AnyNodeRef::ExceptHandlerExceptHandler(handler) => handler
+                ast::AnyNodeRef::ExceptHandler(handler) => handler
                     .type_
                     .as_deref()
                     .is_some_and(|expr| expr.range().contains_range(self.range)),
@@ -1200,7 +1200,7 @@ impl<'m> ContextCursor<'m> {
                 .as_ref()
                 .is_some_and(|name| name.range.contains_range(self.range)),
             ast::AnyNodeRef::Parameter(param) => param.name.range.contains_range(self.range),
-            ast::AnyNodeRef::TypeParamTypeVar(type_param) => {
+            ast::AnyNodeRef::TypeParam(type_param) => {
                 type_param.name.range.contains_range(self.range)
             }
             ast::AnyNodeRef::StmtFor(stmt_for) => {
@@ -1390,7 +1390,7 @@ impl<'m> ContextCursor<'m> {
                         .map(|position| position.select_keywords(AS, NONE))
                         .or_else(|| self.range_end_position(range, node, token).map(|_| AS))
                 }),
-                ast::AnyNodeRef::ExceptHandlerExceptHandler(handler) => handler
+                ast::AnyNodeRef::ExceptHandler(handler) => handler
                     .type_
                     .as_deref()
                     .and_then(|type_| self.range_end_position(type_.range(), node, token))
@@ -1471,7 +1471,7 @@ impl<'m> ContextCursor<'m> {
                         return Some(cause_ty);
                     }
                 }
-                ast::AnyNodeRef::ExceptHandlerExceptHandler(handler)
+                ast::AnyNodeRef::ExceptHandler(handler)
                     if handler.type_.as_deref().is_some_and(contains) =>
                 {
                     return Some(except_ty);
@@ -1584,7 +1584,7 @@ impl<'m> ContextCursor<'m> {
             // type_alias := "type" NAME [type_params] '=' expression
             ast::AnyNodeRef::StmtTypeAlias(stmt) => contains(&stmt.value),
             // except_clause := 'except' expression ':' block
-            ast::AnyNodeRef::ExceptHandlerExceptHandler(handler) => {
+            ast::AnyNodeRef::ExceptHandler(handler) => {
                 handler.type_.as_deref().is_some_and(contains)
             }
 

@@ -11,9 +11,25 @@ A PEP 695 type variable tuple is introduced with a single starred type parameter
 
 ```py
 def foo[*Ts](*args: *Ts) -> None:
-    reveal_type(Ts)  # revealed: TypeVarTuple
+    reveal_type(Ts)  # revealed: <TypeVarTuple instance 'Ts'>
+    reveal_type([Ts])  # revealed: list[TypeVarTuple]
     reveal_type(args)  # revealed: tuple[*Ts@foo]
 ```
+
+## Bounds and constraints
+
+A `TypeVarTuple` cannot have constraints. We still check the names in the constraint list.
+
+<!-- fmt:off -->
+
+```py
+# error: [invalid-syntax] "A variadic type parameter cannot have a bound"
+# error: [unresolved-reference]
+def foo[*Ts: (int, Missing)](*args: *Ts) -> None:
+    reveal_type(args)  # revealed: tuple[*Ts@foo]
+```
+
+<!-- fmt:on -->
 
 ## Variance inference
 

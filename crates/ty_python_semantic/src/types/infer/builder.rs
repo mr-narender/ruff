@@ -30,9 +30,10 @@ use ty_python_core::statement::StatementInner;
 use super::{
     CollectionUseConstraints, DeferredAndUndecorated, DefinitionInference,
     DefinitionInferenceExtra, DefinitionTypes, ExpectedTypeUse, ExpressionInference,
-    ExpressionInferenceExtra, FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference,
-    InferenceRegion, OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra,
-    infer_deferred_types, infer_definition_types, infer_expression_types, infer_unpack_types,
+    ExpressionInferenceExtra, ExpressionInferenceMode, FrozenMap, FrozenSet, FrozenValueMap,
+    FunctionDecoratorInference, InferenceRegion, OtherDefinitionInferenceExtra, ScopeInference,
+    ScopeInferenceExtra, infer_deferred_types, infer_definition_types, infer_expression_types,
+    infer_unpack_types,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
@@ -156,9 +157,9 @@ use ty_python_core::ast_ids::PlaceUse;
 use ty_python_core::definition::{
     AnnotatedAssignmentDefinitionKind, AssignmentDefinitionKind, BindingsOwner,
     ComprehensionDefinitionKind, Definition, DefinitionKind, DefinitionNodeKey, DefinitionState,
-    ExceptHandlerDefinitionKind, ForStmtDefinitionKind, LambdaParameterDefinitionNodeKind,
-    LoopHeaderDefinitionKind, NestedBindingExecution, NestedBindingsDefinitionKind,
-    ParameterDefinitionNodeKind, TargetKind, WithItemDefinitionKind,
+    ForStmtDefinitionKind, LambdaParameterDefinitionNodeKind, LoopHeaderDefinitionKind,
+    NestedBindingExecution, NestedBindingsDefinitionKind, ParameterDefinitionNodeKind, TargetKind,
+    WithItemDefinitionKind,
 };
 use ty_python_core::expression::{Expression, ExpressionContext, ExpressionKind};
 use ty_python_core::narrowing_constraints::ConstraintKey;
@@ -1321,8 +1322,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             }
             InferenceRegion::Deferred(definition) => self.infer_region_deferred(definition),
-            InferenceRegion::Expression(expression, tcx) => {
-                self.infer_region_expression(expression, tcx);
+            InferenceRegion::Expression(expression, mode) => {
+                self.infer_region_expression(expression, mode);
             }
         }
     }
@@ -1633,17 +1634,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     definition,
                 );
             }
-            DefinitionKind::ExceptHandler(except_handler_definition) => {
-                self.infer_except_handler_definition(except_handler_definition, definition);
+            DefinitionKind::ExceptHandler(handler) => {
+                self.infer_except_handler_definition(handler.node(self.module()), definition);
             }
-            DefinitionKind::TypeVar(node) => {
-                self.infer_typevar_definition(node.node(self.module()), definition);
-            }
-            DefinitionKind::ParamSpec(node) => {
-                self.infer_paramspec_definition(node.node(self.module()), definition);
-            }
-            DefinitionKind::TypeVarTuple(node) => {
-                self.infer_typevartuple_definition(node.node(self.module()), definition);
+            DefinitionKind::TypeParam(node) => {
+                self.infer_type_parameter_definition(node.node(self.module()), definition);
             }
             DefinitionKind::LoopHeader(loop_header) => {
                 self.infer_loop_header_definition(loop_header, definition);
@@ -1688,14 +1683,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             DefinitionKind::Class(class) => {
                 self.infer_class_deferred(definition, class.node(self.module()));
             }
-            DefinitionKind::TypeVar(typevar) => {
-                self.infer_typevar_deferred(typevar.node(self.module()));
-            }
-            DefinitionKind::ParamSpec(paramspec) => {
-                self.infer_paramspec_deferred(paramspec.node(self.module()));
-            }
-            DefinitionKind::TypeVarTuple(typevartuple) => {
-                self.infer_typevartuple_deferred(typevartuple.node(self.module()));
+            DefinitionKind::TypeParam(node) => {
+                self.infer_type_parameter_deferred(node.node(self.module()));
             }
             DefinitionKind::Assignment(assignment) => {
                 self.infer_assignment_deferred(
@@ -1707,19 +1696,34 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    fn infer_region_expression(&mut self, expression: Expression<'db>, tcx: TypeContext<'db>) {
+    fn infer_region_expression(
+        &mut self,
+        expression: Expression<'db>,
+        mode: ExpressionInferenceMode<'db>,
+    ) {
         self.setup_dataclass_field_specifiers();
 
+        let tcx = match mode {
+            ExpressionInferenceMode::AtUse(tcx) => tcx,
+            ExpressionInferenceMode::AtLoopEntry(_) => {
+                // We infer the first test for reachability. Leave diagnostics to ordinary
+                // inference, which also checks values from later iterations.
+                self.context.suppress_diagnostics();
+                TypeContext::default()
+            }
+        };
+
+        let node = expression.node_ref(self.db()).node(self.module());
         match expression.kind(self.db()) {
             ExpressionKind::Callee => {
                 self.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
+                self.infer_expression_impl(node, tcx);
             }
             ExpressionKind::Normal | ExpressionKind::Predicate { .. } => {
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
+                self.infer_expression_impl(node, tcx);
             }
             ExpressionKind::TypeExpression => {
-                self.infer_type_expression(expression.node_ref(self.db()).node(self.module()));
+                self.infer_type_expression(node);
             }
         }
     }
@@ -2533,14 +2537,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             handlers,
             orelse,
             finalbody,
-            is_star: _,
         } = try_statement;
 
         self.infer_body(body);
 
         for handler in handlers {
-            let ast::ExceptHandler::ExceptHandler(handler) = handler;
-            let ast::ExceptHandlerExceptHandler {
+            let ast::ExceptHandler {
+                is_star,
                 type_: handled_exceptions,
                 name: symbol_name,
                 body,
@@ -2555,7 +2558,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if symbol_name.is_some() {
                 self.infer_definition(handler);
             } else {
-                self.infer_exception(handled_exceptions.as_deref(), try_statement.is_star);
+                self.infer_exception(handled_exceptions.as_deref(), *is_star);
             }
 
             self.infer_body(body);
@@ -2804,19 +2807,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn infer_except_handler_definition(
         &mut self,
-        except_handler_definition: &ExceptHandlerDefinitionKind,
+        handler: &'ast ast::ExceptHandler,
         definition: Definition<'db>,
     ) {
-        let symbol_ty = self.infer_exception(
-            except_handler_definition.handled_exceptions(self.module()),
-            except_handler_definition.is_star(),
-        );
-
-        self.add_binding(
-            except_handler_definition.node(self.module()).into(),
-            definition,
-        )
-        .insert(self, symbol_ty);
+        let symbol_ty = self.infer_exception(handler.type_.as_deref(), handler.is_star);
+        self.add_binding(handler.into(), definition)
+            .insert(self, symbol_ty);
     }
 
     /// Infer the type for a loop header definition.
@@ -10794,6 +10790,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             PlaceLoadMode::StringAnnotation
         } else if self.is_deferred() {
             PlaceLoadMode::Deferred
+        } else if let InferenceRegion::Expression(_, ExpressionInferenceMode::AtLoopEntry(header)) =
+            self.region
+            && let Some(operand) = source_place.operand()
+            && let Some(snapshot) = self
+                .index
+                .use_def_map(self.db(), operand.scope)
+                .loop_entry_for_use(self.db(), operand.use_id, header)
+        {
+            PlaceLoadMode::AtNameSnapshot(snapshot)
         } else {
             PlaceLoadMode::AtExpression(expr_ref)
         };
@@ -11953,11 +11958,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_params,
         } = type_parameters;
         for type_param in type_params {
-            match type_param {
-                ast::TypeParam::TypeVar(node) => self.infer_definition(node),
-                ast::TypeParam::ParamSpec(node) => self.infer_definition(node),
-                ast::TypeParam::TypeVarTuple(node) => self.infer_definition(node),
-            }
+            self.infer_definition(type_param);
         }
     }
 

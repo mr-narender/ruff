@@ -2419,31 +2419,21 @@ impl<'a> Visitor<'a> for Checker<'a> {
         self.semantic.flags |= SemanticModelFlags::EXCEPTION_HANDLER;
 
         // Step 1: Binding
-        let binding = match except_handler {
-            ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler {
-                type_: _,
-                name,
-                body: _,
-                range: _,
-                node_index: _,
-            }) => {
-                if let Some(name) = name {
-                    // Store the existing binding, if any.
-                    let binding_id = self.semantic.lookup_binding(name.as_str());
+        let binding = if let Some(name) = &except_handler.name {
+            // Store the existing binding, if any.
+            let binding_id = self.semantic.lookup_binding(name.as_str());
 
-                    // Add the bound exception name to the scope.
-                    self.add_binding(
-                        name.as_str(),
-                        name.range(),
-                        BindingKind::BoundException,
-                        BindingFlags::empty(),
-                    );
+            // Add the bound exception name to the scope.
+            self.add_binding(
+                name.as_str(),
+                name.range(),
+                BindingKind::BoundException,
+                BindingFlags::empty(),
+            );
 
-                    Some((name, binding_id))
-                } else {
-                    None
-                }
-            }
+            Some((name, binding_id))
+        } else {
+            None
         };
 
         // Step 2: Traversal
@@ -2536,62 +2526,23 @@ impl<'a> Visitor<'a> for Checker<'a> {
 
     fn visit_type_param(&mut self, type_param: &'a ast::TypeParam) {
         // Step 1: Binding
-        match type_param {
-            ast::TypeParam::TypeVar(ast::TypeParamTypeVar { name, .. })
-            | ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple { name, .. })
-            | ast::TypeParam::ParamSpec(ast::TypeParamParamSpec { name, .. }) => {
-                self.add_binding(
-                    name.as_str(),
-                    name.range(),
-                    BindingKind::TypeParam,
-                    BindingFlags::empty(),
-                );
-            }
-        }
+        self.add_binding(
+            type_param.name.as_str(),
+            type_param.name.range(),
+            BindingKind::TypeParam,
+            BindingFlags::empty(),
+        );
+
         // Step 2: Traversal
-        match type_param {
-            ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
-                bound,
-                default,
-                name: _,
-                range: _,
-                node_index: _,
-            }) => {
-                if let Some(expr) = bound {
-                    self.visit
-                        .type_param_definitions
-                        .push((expr, self.semantic.snapshot()));
-                }
-                if let Some(expr) = default {
-                    self.visit
-                        .type_param_definitions
-                        .push((expr, self.semantic.snapshot()));
-                }
-            }
-            ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
-                default,
-                name: _,
-                range: _,
-                node_index: _,
-            }) => {
-                if let Some(expr) = default {
-                    self.visit
-                        .type_param_definitions
-                        .push((expr, self.semantic.snapshot()));
-                }
-            }
-            ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                default,
-                name: _,
-                range: _,
-                node_index: _,
-            }) => {
-                if let Some(expr) = default {
-                    self.visit
-                        .type_param_definitions
-                        .push((expr, self.semantic.snapshot()));
-                }
-            }
+        if let Some(expr) = type_param.bound() {
+            self.visit
+                .type_param_definitions
+                .push((expr, self.semantic.snapshot()));
+        }
+        if let Some(expr) = type_param.default() {
+            self.visit
+                .type_param_definitions
+                .push((expr, self.semantic.snapshot()));
         }
     }
 
