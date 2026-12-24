@@ -25,27 +25,20 @@ Module(
                     parameters: Parameters {
                         range: 12..19,
                         node_index: NodeIndex(None),
-                        posonlyargs: [],
-                        args: [
-                            ParameterWithDefault {
+                        items: [
+                            Parameter {
                                 range: 13..18,
                                 node_index: NodeIndex(None),
-                                parameter: Parameter {
+                                kind: PositionalOrKeyword,
+                                name: Identifier {
+                                    id: Name("items"),
                                     range: 13..18,
                                     node_index: NodeIndex(None),
-                                    name: Identifier {
-                                        id: Name("items"),
-                                        range: 13..18,
-                                        node_index: NodeIndex(None),
-                                    },
-                                    annotation: None,
                                 },
+                                annotation: None,
                                 default: None,
                             },
                         ],
-                        vararg: None,
-                        kwonlyargs: [],
-                        kwarg: None,
                     },
                     returns: None,
                     body: [
@@ -242,27 +235,20 @@ Module(
                     parameters: Parameters {
                         range: 155..162,
                         node_index: NodeIndex(None),
-                        posonlyargs: [],
-                        args: [
-                            ParameterWithDefault {
+                        items: [
+                            Parameter {
                                 range: 156..161,
                                 node_index: NodeIndex(None),
-                                parameter: Parameter {
+                                kind: PositionalOrKeyword,
+                                name: Identifier {
+                                    id: Name("items"),
                                     range: 156..161,
                                     node_index: NodeIndex(None),
-                                    name: Identifier {
-                                        id: Name("items"),
-                                        range: 156..161,
-                                        node_index: NodeIndex(None),
-                                    },
-                                    annotation: None,
                                 },
+                                annotation: None,
                                 default: None,
                             },
                         ],
-                        vararg: None,
-                        kwonlyargs: [],
-                        kwarg: None,
                     },
                     returns: None,
                     body: [
@@ -382,53 +368,30 @@ Module(
 ## Errors
 
   |
-1 | def generate(items):
 2 |     (yield item for item in items)
   |      ^^^^^ Syntax Error: Unexpected `yield` before the first `for` clause in a generator expression
-3 |     (yield from item for item in items)
-4 |     (yield x for x in (yield, 1))
-  |
 
 
   |
-1 | def generate(items):
-2 |     (yield item for item in items)
 3 |     (yield from item for item in items)
   |      ^^^^^ Syntax Error: Unexpected `yield` before the first `for` clause in a generator expression
-4 |     (yield x for x in (yield, 1))
-  |
 
 
   |
-2 |     (yield item for item in items)
-3 |     (yield from item for item in items)
 4 |     (yield x for x in (yield, 1))
   |      ^^^^^ Syntax Error: Unexpected `yield` before the first `for` clause in a generator expression
-5 |
-6 | async def generate_async(items):
-  |
 
 
   |
-2 |     (yield item for item in items)
-3 |     (yield from item for item in items)
 4 |     (yield x for x in (yield, 1))
   |                        ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
-5 |
-6 | async def generate_async(items):
-  |
 
 
   |
-6 | async def generate_async(items):
 7 |     (yield item async for item in items)
   |      ^^^^^ Syntax Error: Unexpected `yield` before the first `for` clause in a generator expression
-8 |     (yield item async item in items)
-  |
 
 
   |
-6 | async def generate_async(items):
-7 |     (yield item async for item in items)
 8 |     (yield item async item in items)
   |                       ^^^^ Syntax Error: Expected `for`, found identifier

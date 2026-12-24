@@ -158,8 +158,7 @@ use ty_python_core::definition::{
     AnnotatedAssignmentDefinitionKind, AssignmentDefinitionKind, BindingsOwner,
     ComprehensionDefinitionKind, Definition, DefinitionKind, DefinitionNodeKey, DefinitionState,
     ForStmtDefinitionKind, LambdaParameterDefinitionNodeKind, LoopHeaderDefinitionKind,
-    NestedBindingExecution, NestedBindingsDefinitionKind, ParameterDefinitionNodeKind, TargetKind,
-    WithItemDefinitionKind,
+    NestedBindingExecution, NestedBindingsDefinitionKind, TargetKind, WithItemDefinitionKind,
 };
 use ty_python_core::expression::{Expression, ExpressionContext, ExpressionKind};
 use ty_python_core::narrowing_constraints::ConstraintKey;
@@ -1567,59 +1566,30 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             DefinitionKind::Comprehension(comprehension) => {
                 self.infer_comprehension_definition(comprehension, definition);
             }
-            DefinitionKind::Parameter(
-                ParameterDefinitionNodeKind::VariadicPositionalParameter(parameter),
-            ) => {
-                self.infer_variadic_positional_parameter_definition(
-                    parameter.node(self.module()),
-                    definition,
-                );
+            DefinitionKind::Parameter(parameter) => {
+                let parameter = parameter.node(self.module());
+                match parameter.kind {
+                    ast::ParameterKind::Vararg => {
+                        self.infer_variadic_positional_parameter_definition(parameter, definition);
+                    }
+                    ast::ParameterKind::Kwarg => {
+                        self.infer_variadic_keyword_parameter_definition(parameter, definition);
+                    }
+                    ast::ParameterKind::PositionalOnly
+                    | ast::ParameterKind::PositionalOrKeyword
+                    | ast::ParameterKind::KeywordOnly => {
+                        self.infer_parameter_definition(parameter, Some(definition));
+                    }
+                }
             }
-            DefinitionKind::Parameter(ParameterDefinitionNodeKind::VariadicKeywordParameter(
+            DefinitionKind::LambdaParameter(LambdaParameterDefinitionNodeKind {
+                index,
+                lambda,
                 parameter,
-            )) => {
-                self.infer_variadic_keyword_parameter_definition(
-                    parameter.node(self.module()),
-                    definition,
-                );
-            }
-            DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(
-                parameter_with_default,
-            )) => {
-                self.infer_parameter_definition(
-                    parameter_with_default.node(self.module()),
-                    Some(definition),
-                );
-            }
-            DefinitionKind::LambdaParameter(LambdaParameterDefinitionNodeKind {
-                index,
-                lambda,
-                parameter: ParameterDefinitionNodeKind::VariadicPositionalParameter(parameter),
-            }) => {
-                self.infer_variadic_positional_lambda_parameter_definition(
-                    *index,
-                    parameter.node(self.module()),
-                    lambda.node(self.module()),
-                    definition,
-                );
-            }
-            DefinitionKind::LambdaParameter(LambdaParameterDefinitionNodeKind {
-                parameter: ParameterDefinitionNodeKind::VariadicKeywordParameter(parameter),
-                ..
-            }) => {
-                self.infer_variadic_keyword_lambda_parameter_definition(
-                    parameter.node(self.module()),
-                    definition,
-                );
-            }
-            DefinitionKind::LambdaParameter(LambdaParameterDefinitionNodeKind {
-                index,
-                lambda,
-                parameter: ParameterDefinitionNodeKind::Parameter(parameter_with_default),
             }) => {
                 self.infer_lambda_parameter_definition(
                     *index,
-                    parameter_with_default.node(self.module()),
+                    parameter.node(self.module()),
                     lambda.node(self.module()),
                     definition,
                 );
@@ -2174,7 +2144,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // N.B. the implementation here is the ~same as for `UNSOUND_YIELD` and `UNSOUND_RETURN`;
         // update those too if updating this!
-        if self.context.is_lint_enabled(&UNSOUND_ASSIGNMENT)
+        if let Some(lint) = self.context.enabled_lint(&UNSOUND_ASSIGNMENT)
             && !self.file().is_stub(db)
             && target_ty.is_fully_static(db, env)
             && !self.is_in_dataclass_like_class_body()
@@ -2182,6 +2152,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         {
             report_unsound_assignment(
                 &self.context,
+                lint,
                 target_node,
                 definition,
                 declaration,
@@ -2967,7 +2938,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // As a micro-optimization, skip the narrowing query when an unguarded
         // irrefutable pattern already guarantees that the match is exhaustive.
-        if self.context.is_lint_enabled(&NON_EXHAUSTIVE_MATCH)
+        if let Some(lint) = self.context.enabled_lint(&NON_EXHAUSTIVE_MATCH)
             && let Some(last_case) = cases.last()
             && (last_case.guard.is_some() || !last_case.pattern.is_irrefutable())
             && let Some(last_pattern) = self.index.last_match_pattern(subject)
@@ -2976,6 +2947,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 type_narrowed_after_pattern(db, last_pattern, PatternSubjectExpansion::Expanded);
             if !remaining.is_equivalent_to(db, self.program_environment(), Type::Never) {
                 self.report_non_exhaustive_match(
+                    lint,
                     match_statement,
                     subject_ty,
                     last_pattern,
@@ -4054,17 +4026,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             target_name,
             definition,
         )));
-        if !self.context.is_lint_enabled(&MISMATCHED_SENTINEL_NAME) {
+        let Some(lint) = self.context.enabled_lint(&MISMATCHED_SENTINEL_NAME) else {
             return Some(sentinel);
-        }
+        };
 
         let name = name_literal.value.to_str();
         let expected_name = self.expected_sentinel_name(name, target_name);
 
         if name != expected_name
-            && let Some(builder) = self
-                .context
-                .report_lint(&MISMATCHED_SENTINEL_NAME, name_arg)
+            && let Some(builder) = self.context.report_enabled_lint(lint, name_arg)
         {
             let mut diagnostic = builder.into_diagnostic(format_args!(
                 "The name passed to `{}` does not match the variable it is assigned to",
@@ -5963,14 +5933,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         if let Some(decorated_function) = decorated_function
             && let Some(decorator_bindings) = decorator_bindings.as_ref()
-            && self
+            && let Some(lint) = self
                 .context
-                .is_lint_enabled(&DYNAMIC_FUNCTION_DECORATOR_RETURN)
+                .enabled_lint(&DYNAMIC_FUNCTION_DECORATOR_RETURN)
             && inferred_ty.is_equivalent_to(db, env, Type::any())
             && !decorated_ty.is_equivalent_to(db, env, Type::any())
         {
             report_dynamic_function_decorator_return(
                 &self.context,
+                lint,
                 decorator_node,
                 decorated_ty,
                 decorator_bindings,
@@ -8970,70 +8941,45 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         });
 
         let parameters = if let Some(parameters) = parameters {
-            let positional_only = parameters
-                .posonlyargs
-                .iter()
-                .map(|param| {
-                    let parameter = Parameter::positional_only(Some(param.name().id.clone()))
-                        .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
-                        .with_optional_default_type(param.default().map(|default_expr| {
-                            self.infer_expression(default_expr, TypeContext::default())
-                                .replace_parameter_defaults(db, env)
-                        }));
+            // Invalid defaults on variadic parameters never become part of the callable signature.
+            // Check them even on repeated parameters that have no binding.
+            if !self.module().has_valid_syntax() {
+                for default in parameters
+                    .iter()
+                    .filter(|p| p.is_variadic())
+                    .filter_map(ast::Parameter::default)
+                {
+                    self.infer_expression(default, TypeContext::default());
+                }
+            }
 
-                    if let Some(annotated_type) = parameter_types.next().flatten() {
-                        parameter.with_annotated_type(annotated_type)
-                    } else {
-                        parameter
+            let parameters = parameters.iter_in_binding_order().map(|node| {
+                let name = node.name.id.clone();
+                let parameter = match node.kind {
+                    ast::ParameterKind::PositionalOnly => Parameter::positional_only(Some(name)),
+                    ast::ParameterKind::PositionalOrKeyword => {
+                        Parameter::positional_or_keyword(name)
                     }
-                })
-                .collect::<Vec<_>>();
-            let positional_or_keyword = parameters
-                .args
-                .iter()
-                .map(|param| {
-                    let parameter = Parameter::positional_or_keyword(param.name().id.clone())
-                        .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
-                        .with_optional_default_type(param.default().map(|default_expr| {
-                            self.infer_expression(default_expr, TypeContext::default())
-                                .replace_parameter_defaults(db, env)
-                        }));
-
-                    if let Some(annotated_type) = parameter_types.next().flatten() {
-                        parameter.with_annotated_type(annotated_type)
-                    } else {
-                        parameter
-                    }
-                })
-                .collect::<Vec<_>>();
-            let variadic = parameters.vararg.as_ref().map(|param| {
-                Parameter::variadic(param.name().id.clone())
-                    .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
+                    ast::ParameterKind::KeywordOnly => Parameter::keyword_only(name),
+                    ast::ParameterKind::Vararg => Parameter::variadic(name),
+                    ast::ParameterKind::Kwarg => Parameter::keyword_variadic(name),
+                }
+                .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter));
+                if node.is_variadic() {
+                    return parameter;
+                }
+                let parameter = parameter.with_optional_default_type(node.default().map(|expr| {
+                    self.infer_expression(expr, TypeContext::default())
+                        .replace_parameter_defaults(db, env)
+                }));
+                if parameter.is_positional()
+                    && let Some(annotated_type) = parameter_types.next().flatten()
+                {
+                    parameter.with_annotated_type(annotated_type)
+                } else {
+                    parameter
+                }
             });
-            let keyword_only = parameters
-                .kwonlyargs
-                .iter()
-                .map(|param| {
-                    Parameter::keyword_only(param.name().id.clone())
-                        .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
-                        .with_optional_default_type(param.default().map(|default_expr| {
-                            self.infer_expression(default_expr, TypeContext::default())
-                                .replace_parameter_defaults(db, env)
-                        }))
-                })
-                .collect::<Vec<_>>();
-            let keyword_variadic = parameters.kwarg.as_ref().map(|param| {
-                Parameter::keyword_variadic(param.name().id.clone())
-                    .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
-            });
-
-            let parameters = positional_only
-                .into_iter()
-                .chain(positional_or_keyword)
-                .chain(variadic)
-                .chain(keyword_only)
-                .chain(keyword_variadic);
-
             Parameters::from_annotation(db, parameters)
         } else {
             Parameters::empty()
@@ -9834,11 +9780,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // subclasses of the protocol to be passed to parameters that accept `type[SomeProtocol]`.
             // <https://typing.python.org/en/latest/spec/protocol.html#type-and-class-objects-vs-protocols>.
             if !callable_type.is_subclass_of()
-                && self.context.is_lint_enabled(&ABSTRACT_CLASS_INSTANTIATION)
+                && let Some(lint) = self.context.enabled_lint(&ABSTRACT_CLASS_INSTANTIATION)
             {
                 if let Some(protocol) = class.into_protocol_class(db) {
                     report_attempted_protocol_instantiation(
                         &self.context,
+                        lint,
                         call_expression,
                         protocol,
                     );
@@ -9847,6 +9794,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     if !abstract_methods.is_empty() {
                         report_attempted_instantiation_of_abstract_class(
                             &self.context,
+                            lint,
                             call_expression,
                             class,
                             &abstract_methods,
@@ -10351,7 +10299,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 yielded_ty,
                 GeneratorMismatchKind::YieldType,
             );
-        } else if self.context.is_lint_enabled(&UNSOUND_YIELD)
+        } else if let Some(lint) = self.context.enabled_lint(&UNSOUND_YIELD)
             && expected_yield_ty.is_fully_static(db, env)
             && !yielded_ty.is_pure_redundant_with(db, env, expected_yield_ty)
         {
@@ -10359,6 +10307,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // update those too if updating this!
             report_unsound_yield(
                 &self.context,
+                lint,
                 yielded_value,
                 yield_kind,
                 return_type_span,
@@ -10920,11 +10869,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let function_parameters = &*current_function.parameters;
 
         // `self`/`cls` can't be a keyword-only parameter.
-        if function_parameters.posonlyargs.is_empty() && function_parameters.args.is_empty() {
-            return;
-        }
-
-        let Some(first_parameter) = function_parameters.iter_non_variadic_params().next() else {
+        let Some(first_parameter) = function_parameters.first_positional() else {
             return;
         };
 

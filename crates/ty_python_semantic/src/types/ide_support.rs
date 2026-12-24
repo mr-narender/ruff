@@ -14,7 +14,7 @@ use crate::types::{
     CallDunderError, ClassBase, ClassLiteral, KnownClass, KnownFunction, KnownUnion,
     PropertyAccessorRole, Type, TypeContext, TypeVarBoundOrConstraints, binding_type,
 };
-use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
+use crate::{Db, HasDefinition, HasOptionalDefinition, HasType, ProgramEnvironment, SemanticModel};
 use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
@@ -43,16 +43,16 @@ static CLASS_MATCHER: LazyLock<NameMatcher<'static>> =
 /// Returns the inferred type to show beside a required, unannotated function parameter.
 pub fn inlay_hint_parameter_type<'db>(
     model: &SemanticModel<'db>,
-    parameter: &ast::ParameterWithDefault,
+    parameter: &ast::Parameter,
 ) -> Option<Type<'db>> {
     // We currently show parameter type hints only for pytest fixtures,
-    // and pytest doesn't inject fixtures for parameters with defaults.
-    if parameter.annotation().is_some() || parameter.default().is_some() {
+    // and pytest doesn't inject fixtures for variadic parameters or parameters with defaults.
+    if parameter.is_variadic() || parameter.has_annotation() || parameter.has_default() {
         return None;
     }
 
     let db = model.db();
-    let definition = parameter.definition(model);
+    let definition = parameter.optional_definition(model)?;
 
     // Skip lambda parameters because Python doesn't allow annotations there.
     if matches!(definition.kind(db), DefinitionKind::LambdaParameter(_)) {

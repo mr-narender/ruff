@@ -6,27 +6,27 @@ use smallvec::{SmallVec, smallvec};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use ruff_db::diagnostic::{
-    Annotation, Diagnostic, DiagnosticId, IntoDiagnosticMessage, LintName, Severity, Span,
-};
+use ruff_db::PythonFile;
+use ruff_db::diagnostic::LintName;
+use ruff_db::parsed::parsed_module;
 use ruff_db::source::{script_tag, source_text};
-use ruff_db::{PythonFile, files::File, parsed::parsed_module};
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_trivia::indentation_at_offset;
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use rustc_hash::FxHasher;
 
-use crate::diagnostic::DiagnosticGuard;
-use crate::lint::{GetLintError, Level, LintMetadata, LintRegistry, LintStatus};
+use crate::Db;
+use crate::declare_lint;
+use crate::diagnostic::{LintContext, LintDiagnosticGuardBuilder, LintEnabled};
+use crate::lint::{GetLintError, Level, LintId, LintRegistry, LintStatus};
+
 pub use crate::suppression::add_ignore::suppress_single;
 pub(crate) use crate::suppression::add_ignore::{SuppressFix, suppress_all};
 use crate::suppression::parser::{
     ParseError, ParseErrorKind, SuppressionComment, SuppressionParser,
 };
 use crate::suppression::unused::check_unused_suppressions;
-use crate::types::TypeCheckDiagnostics;
-use crate::{Db, declare_lint, lint::LintId};
 
 declare_lint! {
     #[doc = include_str!("../resources/lint_docs/unused-ignore-comment.md")]
@@ -156,26 +156,44 @@ pub(crate) fn suppressions(db: &dyn Db, file: PythonFile<'_>) -> Suppressions {
     builder.finish()
 }
 
-pub(crate) fn check_suppressions(
-    db: &dyn Db,
-    file: PythonFile<'_>,
-    diagnostics: TypeCheckDiagnostics,
-) -> Vec<Diagnostic> {
-    let mut context = CheckSuppressionsContext::new(db, file, diagnostics);
+pub(crate) fn check_suppressions(lints: &LintContext<'_>) {
+    let context = SuppressionContext {
+        lints,
+        suppressions: suppressions(lints.db, lints.python_file()),
+    };
 
-    check_unknown_rule(&mut context);
-    check_renamed_rules(&mut context);
-    check_invalid_suppression(&mut context);
-    check_blanket_suppressions(&mut context);
-    check_unused_suppressions(&mut context);
-
-    context.diagnostics.into_inner().into_diagnostics()
+    check_unknown_rule(&context);
+    check_renamed_rules(&context);
+    check_invalid_suppression(&context);
+    check_blanket_suppressions(&context);
+    check_unused_suppressions(&context);
 }
 
-fn check_blanket_suppressions(context: &mut CheckSuppressionsContext) {
-    if context.is_lint_disabled(&BLANKET_IGNORE_COMMENT) {
-        return;
+/// The file's ignore comments and the shared context that tracks which ones were used.
+struct SuppressionContext<'ctx, 'db> {
+    lints: &'ctx LintContext<'db>,
+    suppressions: &'db Suppressions,
+}
+
+impl<'db> SuppressionContext<'_, 'db> {
+    /// Reports a diagnostic without checking if the lint at the given range is suppressed or marking
+    /// the suppression as used.
+    ///
+    /// The blanket and unused ignore checks handle both steps themselves so
+    /// that an ignore cannot suppress its own diagnostic.
+    fn report_lint_skip_suppression(
+        &self,
+        lint: LintEnabled,
+        range: TextRange,
+    ) -> LintDiagnosticGuardBuilder<'_, 'db> {
+        self.lints.report_lint_unchecked(lint, range)
     }
+}
+
+fn check_blanket_suppressions(context: &SuppressionContext<'_, '_>) {
+    let Some(lint) = context.lints.enabled_lint(&BLANKET_IGNORE_COMMENT) else {
+        return;
+    };
 
     for suppression in context.suppressions.iter().filter(|suppression| {
         suppression.kind == SuppressionKind::Ty && suppression.target == SuppressionTarget::All
@@ -185,30 +203,30 @@ fn check_blanket_suppressions(context: &mut CheckSuppressionsContext) {
         if let Some(lint_suppression) = select_preferred_suppression(
             context
                 .suppressions
-                .lint_suppressions(suppression.range, LintId::of(&BLANKET_IGNORE_COMMENT))
+                .lint_suppressions(suppression.range, lint.id())
                 .filter(|candidate| candidate.target.is_lint()),
             suppression.range,
         ) {
             context
-                .diagnostics
-                .borrow_mut()
+                .lints
+                .used_suppressions()
                 .mark_used(lint_suppression.id());
-        } else if let Some(diag) =
-            context.report_unchecked(&BLANKET_IGNORE_COMMENT, suppression.range)
-        {
-            diag.into_diagnostic("Use specific rule codes in `ty: ignore`");
+        } else {
+            context
+                .report_lint_skip_suppression(lint, suppression.range)
+                .into_diagnostic("Use specific rule codes in `ty: ignore`");
         }
     }
 }
 
 /// Checks for `ty: ignore` and `type: ignore[ty:<code>]` comments that reference unknown rules.
-fn check_unknown_rule(context: &mut CheckSuppressionsContext) {
-    if context.is_lint_disabled(&UNKNOWN_RULE_IN_IGNORE_COMMENT) {
+fn check_unknown_rule(context: &SuppressionContext<'_, '_>) {
+    let Some(lint) = context.lints.enabled_lint(&UNKNOWN_RULE_IN_IGNORE_COMMENT) else {
         return;
-    }
+    };
 
     for unknown in &context.suppressions.unknown {
-        if let Some(diag) = context.report_lint(&UNKNOWN_RULE_IN_IGNORE_COMMENT, unknown.range) {
+        if let Some(diag) = context.lints.report_enabled_lint(lint, unknown.range) {
             let mut diag = diag.into_diagnostic(&unknown.reason);
             if let Some(info) = unknown.reason.info() {
                 diag.info(info);
@@ -217,12 +235,13 @@ fn check_unknown_rule(context: &mut CheckSuppressionsContext) {
     }
 }
 
-fn check_renamed_rules(context: &mut CheckSuppressionsContext) {
-    if context.is_lint_disabled(&RENAMED_RULE_IN_IGNORE_COMMENT) {
+fn check_renamed_rules(context: &SuppressionContext<'_, '_>) {
+    let lints = context.lints;
+    let Some(renamed) = lints.enabled_lint(&RENAMED_RULE_IN_IGNORE_COMMENT) else {
         return;
-    }
+    };
 
-    let source = source_text(context.db, context.file());
+    let source = source_text(lints.db, lints.file);
     for suppression in context.suppressions.iter() {
         let SuppressionTarget::Lint(lint) = suppression.target else {
             continue;
@@ -236,7 +255,7 @@ fn check_renamed_rules(context: &mut CheckSuppressionsContext) {
         if name == canonical {
             continue;
         }
-        let Some(diag) = context.report_lint(&RENAMED_RULE_IN_IGNORE_COMMENT, range) else {
+        let Some(diag) = lints.report_enabled_lint(renamed, range) else {
             continue;
         };
         let mut diag = diag.into_diagnostic(format_args!(
@@ -251,122 +270,19 @@ fn check_renamed_rules(context: &mut CheckSuppressionsContext) {
     }
 }
 
-fn check_invalid_suppression(context: &mut CheckSuppressionsContext) {
-    if context.is_lint_disabled(&INVALID_IGNORE_COMMENT) {
+fn check_invalid_suppression(context: &SuppressionContext<'_, '_>) {
+    let Some(lint) = context.lints.enabled_lint(&INVALID_IGNORE_COMMENT) else {
         return;
-    }
+    };
 
     for invalid in &context.suppressions.invalid {
-        if let Some(diag) = context.report_lint(&INVALID_IGNORE_COMMENT, invalid.error.range) {
+        if let Some(diag) = context.lints.report_enabled_lint(lint, invalid.error.range) {
             diag.into_diagnostic(format_args!(
                 "Invalid `{kind}` comment: {reason}",
                 kind = invalid.kind,
                 reason = invalid.error
             ));
         }
-    }
-}
-
-struct CheckSuppressionsContext<'a> {
-    db: &'a dyn Db,
-    python_file: PythonFile<'a>,
-    suppressions: &'a Suppressions,
-    diagnostics: std::cell::RefCell<TypeCheckDiagnostics>,
-}
-
-impl<'a> CheckSuppressionsContext<'a> {
-    fn new(db: &'a dyn Db, python_file: PythonFile<'a>, diagnostics: TypeCheckDiagnostics) -> Self {
-        Self {
-            db,
-            python_file,
-            suppressions: suppressions(db, python_file),
-            diagnostics: diagnostics.into(),
-        }
-    }
-
-    fn file(&self) -> File {
-        self.python_file.file(self.db)
-    }
-
-    fn is_lint_disabled(&self, lint: &'static LintMetadata) -> bool {
-        !self
-            .db
-            .rule_selection(self.file())
-            .is_enabled(LintId::of(lint))
-    }
-
-    fn is_suppression_used(&self, id: FileSuppressionId) -> bool {
-        self.diagnostics.borrow().is_used(id)
-    }
-
-    fn report_lint<'ctx>(
-        &'ctx self,
-        lint: &'static LintMetadata,
-        range: TextRange,
-    ) -> Option<SuppressionDiagnosticGuardBuilder<'ctx, 'a>> {
-        if let Some(suppression) = self.suppressions.find_suppression(range, LintId::of(lint)) {
-            self.diagnostics.borrow_mut().mark_used(suppression.id());
-            return None;
-        }
-
-        self.report_unchecked(lint, range)
-    }
-
-    /// Reports a diagnostic without checking if the lint at the given range is suppressed or marking
-    /// the suppression as used.
-    fn report_unchecked<'ctx>(
-        &'ctx self,
-        lint: &'static LintMetadata,
-        range: TextRange,
-    ) -> Option<SuppressionDiagnosticGuardBuilder<'ctx, 'a>> {
-        SuppressionDiagnosticGuardBuilder::new(self, lint, range)
-    }
-}
-
-/// A builder for constructing a diagnostic guard.
-///
-/// This type exists to separate the phases of "check if a diagnostic should
-/// be reported" and "build the actual diagnostic."
-struct SuppressionDiagnosticGuardBuilder<'ctx, 'db> {
-    ctx: &'ctx CheckSuppressionsContext<'db>,
-    id: DiagnosticId,
-    range: TextRange,
-    severity: Severity,
-}
-
-impl<'ctx, 'db> SuppressionDiagnosticGuardBuilder<'ctx, 'db> {
-    fn new(
-        ctx: &'ctx CheckSuppressionsContext<'db>,
-        lint: &'static LintMetadata,
-        range: TextRange,
-    ) -> Option<Self> {
-        let severity = ctx
-            .db
-            .rule_selection(ctx.file())
-            .severity(LintId::of(lint))?;
-
-        Some(Self {
-            ctx,
-            id: DiagnosticId::Lint(lint.name()),
-            severity,
-            range,
-        })
-    }
-
-    /// Create a new guard.
-    ///
-    /// This initializes a new diagnostic using the given message along with
-    /// the ID and severity used to create this builder.
-    ///
-    /// The diagnostic can be further mutated on the guard via its `DerefMut`
-    /// impl to `Diagnostic`.
-    fn into_diagnostic(self, message: impl IntoDiagnosticMessage) -> DiagnosticGuard<'ctx> {
-        let mut diag = Diagnostic::new(self.id, self.severity, message);
-
-        let file = self.ctx.file();
-        let primary_span = Span::from(file).with_range(self.range);
-        diag.annotate(Annotation::primary(primary_span));
-        DiagnosticGuard::new(file, &self.ctx.diagnostics, diag)
     }
 }
 

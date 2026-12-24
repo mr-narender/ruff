@@ -25,27 +25,20 @@ Module(
                     parameters: Parameters {
                         range: 12..18,
                         node_index: NodeIndex(None),
-                        posonlyargs: [],
-                        args: [
-                            ParameterWithDefault {
+                        items: [
+                            Parameter {
                                 range: 13..17,
                                 node_index: NodeIndex(None),
-                                parameter: Parameter {
+                                kind: PositionalOrKeyword,
+                                name: Identifier {
+                                    id: Name("flag"),
                                     range: 13..17,
                                     node_index: NodeIndex(None),
-                                    name: Identifier {
-                                        id: Name("flag"),
-                                        range: 13..17,
-                                        node_index: NodeIndex(None),
-                                    },
-                                    annotation: None,
                                 },
+                                annotation: None,
                                 default: None,
                             },
                         ],
-                        vararg: None,
-                        kwonlyargs: [],
-                        kwarg: None,
                     },
                     returns: None,
                     body: [
@@ -171,25 +164,15 @@ Module(
 ## Errors
 
   |
-1 | def generate(flag):
 2 |     yield if flag else None
   |     ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
-3 |     (yield, 1)
-4 |     with (yield or 1): pass
-  |
 
 
   |
-1 | def generate(flag):
-2 |     yield if flag else None
 3 |     (yield, 1)
   |      ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
-4 |     with (yield or 1): pass
-  |
 
 
   |
-2 |     yield if flag else None
-3 |     (yield, 1)
 4 |     with (yield or 1): pass
   |           ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
