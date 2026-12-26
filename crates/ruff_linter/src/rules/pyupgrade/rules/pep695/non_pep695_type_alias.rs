@@ -4,7 +4,9 @@ use ruff_macros::{ViolationMetadata, derive_message_formats};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::visitor::Visitor;
-use ruff_python_ast::{Expr, ExprCall, ExprName, Keyword, StmtAnnAssign, StmtAssign, StmtRef};
+use ruff_python_ast::{
+    Expr, ExprCall, ExprName, Keyword, StmtAnnAssign, StmtAssign, StmtRef, TypeParamKind,
+};
 use ruff_python_edits::unwrapped_call_argument;
 use ruff_text_size::Ranged;
 
@@ -15,7 +17,7 @@ use crate::{Edit, Fix, FixAvailability, Violation};
 use ruff_python_ast::PythonVersion;
 
 use super::{
-    DisplayTypeVars, TypeParamKind, TypeVar, TypeVarReferenceVisitor, expr_name_to_type_var,
+    DisplayTypeVars, TypeVar, TypeVarLookup, TypeVarReferenceVisitor, expr_name_to_type_var,
     non_default_follows_default,
 };
 
@@ -29,10 +31,6 @@ use super::{
 /// support for generics.
 ///
 /// ## Known problems
-/// [PEP 695] uses inferred variance for type parameters, instead of the
-/// `covariant` and `contravariant` keywords used by `TypeVar` variables. As
-/// such, rewriting a type alias using a PEP-695 `type` statement may change
-/// the variance of the alias's type parameters.
 ///
 /// Unlike type aliases that use simple assignments, definitions created using
 /// [PEP 695] `type` statements cannot be used as drop-in replacements at
@@ -62,8 +60,8 @@ use super::{
 ///
 /// ## Fix safety
 ///
-/// This fix is always marked unsafe because it can change runtime behavior and type-checking
-/// semantics, as described above. It may also remove comments.
+/// This fix is always marked unsafe because it can change runtime behavior, as described above.
+/// It may also remove comments.
 ///
 /// The rule also cannot inspect type variables defined in another module. For `TypeAlias`
 /// annotations, this means the fix may fail to convert legacy type variables to type parameters,
@@ -180,14 +178,17 @@ pub(crate) fn non_pep695_type_alias_type(checker: &Checker, stmt: &StmtAssign) {
     let Some(vars) = type_params
         .iter()
         .map(|expr| {
-            expr.as_name_expr().map(|name| {
-                expr_name_to_type_var(checker.semantic(), name).unwrap_or(TypeVar {
+            let name = expr.as_name_expr()?;
+            match expr_name_to_type_var(checker.semantic(), name) {
+                TypeVarLookup::Resolved(var) => Some(var),
+                TypeVarLookup::UnpackedKwargs => None,
+                TypeVarLookup::Unresolved => Some(TypeVar {
                     name: &name.id,
                     restriction: None,
                     kind: TypeParamKind::TypeVar,
                     default: None,
-                })
-            })
+                }),
+            }
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -238,14 +239,10 @@ pub(crate) fn non_pep695_type_alias(checker: &Checker, stmt: &StmtAnnAssign) {
         return;
     };
 
-    let vars = {
-        let mut visitor = TypeVarReferenceVisitor {
-            vars: vec![],
-            semantic: checker.semantic(),
-            any_skipped: false,
-        };
-        visitor.visit_expr(value);
-        visitor.vars
+    let mut visitor = TypeVarReferenceVisitor::new(checker.semantic());
+    visitor.visit_expr(value);
+    let Some(vars) = visitor.vars else {
+        return;
     };
 
     // Type variables must be unique; filter while preserving order.

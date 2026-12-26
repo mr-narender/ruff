@@ -14,8 +14,9 @@ use ruff_db::file_revision::FileRevision;
 use ruff_db::files::{File, FilePath};
 use ruff_db::system::walk_directory::WalkDirectoryBuilder;
 use ruff_db::system::{
-    Command, CommandExecutor, DirectoryEntry, FileType, Metadata, Result, System, SystemPath,
-    SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, WhichResult, WritableSystem,
+    Command, CommandExecutor, DirectoryEntry, FileType, Metadata, ProgramVersion, Result, System,
+    SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, WhichResult,
+    WritableSystem,
 };
 use ruff_notebook::{Notebook, NotebookError};
 use ruff_python_ast::PySourceType;
@@ -187,6 +188,14 @@ impl System for LSPSystem {
         self.native_system.is_same_file(first, second)
     }
 
+    fn is_file_open(&self, path: &FilePath) -> bool {
+        match path {
+            FilePath::System(path) => self.system_path_to_document(path).is_some(),
+            FilePath::SystemVirtual(path) => self.system_virtual_path_to_document(path).is_some(),
+            FilePath::Vendored(_) => false,
+        }
+    }
+
     fn source_type(&self, path: &SystemPath) -> Option<PySourceType> {
         let document = self.system_path_to_document(path)?;
         Self::source_type_from_document(document, path.extension())
@@ -244,6 +253,10 @@ impl System for LSPSystem {
 
     fn which(&self, name: &str) -> WhichResult {
         self.native_system.which(name)
+    }
+
+    fn program_version(&self) -> Option<&ProgramVersion> {
+        self.native_system.program_version()
     }
 
     fn current_directory(&self) -> &SystemPath {

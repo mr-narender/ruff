@@ -1,40 +1,47 @@
+use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::token::Tokens;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
-use ruff_text_size::{TextLen, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use std::fmt::Write as _;
 
 use crate::lint::LintId;
 use crate::suppression::{
-    CheckSuppressionsContext, Suppression, SuppressionKind, SuppressionTarget,
-    UNUSED_IGNORE_COMMENT, UNUSED_TYPE_IGNORE_COMMENT, select_preferred_suppression,
+    Suppression, SuppressionContext, SuppressionKind, SuppressionTarget, UNUSED_IGNORE_COMMENT,
+    UNUSED_TYPE_IGNORE_COMMENT, select_preferred_suppression,
 };
 
-/// Checks for unused suppression comments in `file` and
-/// adds diagnostic for each of them to `diagnostics`.
+/// Report unused `ty: ignore` and `type: ignore` comments after all other
+/// lints have recorded their suppressions.
 ///
-/// Does nothing if the [`UNUSED_IGNORE_COMMENT`] rule is disabled.
-pub(super) fn check_unused_suppressions(context: &mut CheckSuppressionsContext) {
-    if context.is_lint_disabled(&UNUSED_IGNORE_COMMENT)
-        && context.is_lint_disabled(&UNUSED_TYPE_IGNORE_COMMENT)
-    {
+/// Skip this check if both [`UNUSED_IGNORE_COMMENT`] and
+/// [`UNUSED_TYPE_IGNORE_COMMENT`] are disabled.
+pub(super) fn check_unused_suppressions(context: &SuppressionContext<'_, '_>) {
+    let all = context.suppressions;
+    if all.iter().next().is_none() {
         return;
     }
 
-    let diagnostics = context.diagnostics.get_mut();
+    let lints = context.lints;
+    let ty_ignore = lints.enabled_lint(&UNUSED_IGNORE_COMMENT);
+    let type_ignore = lints.enabled_lint(&UNUSED_TYPE_IGNORE_COMMENT);
+    if ty_ignore.is_none() && type_ignore.is_none() {
+        return;
+    }
 
-    let all = context.suppressions;
+    let used = lints.used_suppressions();
     let mut unused = Vec::with_capacity(
         all.file
             .len()
             .saturating_add(all.inline.len())
-            .saturating_sub(diagnostics.used_len()),
+            .saturating_sub(used.len()),
     );
 
     // Collect all suppressions that are unused after type-checking.
     for suppression in all.iter() {
-        if diagnostics.is_used(suppression.id()) {
+        if used.contains(suppression.id()) {
             continue;
         }
 
@@ -50,7 +57,7 @@ pub(super) fn check_unused_suppressions(context: &mut CheckSuppressionsContext) 
                 }),
             suppression.range,
         ) {
-            diagnostics.mark_used(unused_suppression.id());
+            used.mark_used(unused_suppression.id());
             continue;
         }
 
@@ -65,30 +72,34 @@ pub(super) fn check_unused_suppressions(context: &mut CheckSuppressionsContext) 
             // ```py
             // a = 10 / 2  # ty: ignore[unused-ignore-comment, division-by-zero]
             // ```
-            !context.is_suppression_used(suppression.id())
+            !used.contains(suppression.id())
         })
         .peekable();
 
-    let source = source_text(context.db, context.file);
+    if unused_iter.peek().is_none() {
+        return;
+    }
+
+    let source = source_text(lints.db, lints.file);
+    let parsed = parsed_module(lints.db, lints.python_file()).load(lints.db);
 
     while let Some(suppression) = unused_iter.next() {
-        let unused_lint = match suppression.kind {
-            SuppressionKind::Ty => &UNUSED_IGNORE_COMMENT,
-            SuppressionKind::TypeIgnore => &UNUSED_TYPE_IGNORE_COMMENT,
+        let lint = match suppression.kind {
+            SuppressionKind::Ty => ty_ignore,
+            SuppressionKind::TypeIgnore => type_ignore,
+        };
+        let Some(lint) = lint else {
+            continue;
         };
 
         let mut diag = match suppression.target {
-            SuppressionTarget::All => {
-                let Some(diag) = context.report_unchecked(unused_lint, suppression.range) else {
-                    continue;
-                };
-
-                diag.into_diagnostic(format_args!(
+            SuppressionTarget::All => context
+                .report_lint_skip_suppression(lint, suppression.range)
+                .into_diagnostic(format_args!(
                     "Unused blanket `{}` directive",
                     suppression.kind
-                ))
-            }
-            SuppressionTarget::Lint(lint) => {
+                )),
+            SuppressionTarget::Lint(_) => {
                 // A single code in a `ty: ignore[<code1>, <code2>, ...]` directive
 
                 // Is this the first code directly after the `[`?
@@ -102,13 +113,13 @@ pub(super) fn check_unused_suppressions(context: &mut CheckSuppressionsContext) 
                 // Group successive codes together into a single diagnostic,
                 // or report the entire directive if all codes are unused.
                 while let Some(next) = unused_iter.peek() {
-                    if let SuppressionTarget::Lint(next_lint) = next.target
+                    if next.target.is_lint()
                         && next.comment_range == current.comment_range
                         && source[TextRange::new(current.range.end(), next.range.start())]
                             .chars()
                             .all(|c| c.is_whitespace() || c == ',')
                     {
-                        unused_codes.push(next_lint);
+                        unused_codes.push(&source[next.range]);
                         current = *next;
                         unused_iter.next();
                     } else {
@@ -123,90 +134,87 @@ pub(super) fn check_unused_suppressions(context: &mut CheckSuppressionsContext) 
 
                 // If only some codes are unused
                 if !includes_first_code || !includes_last_code {
-                    let mut codes = format!("'{}'", lint.name());
+                    let mut codes = format!("'{}'", &source[suppression.range]);
                     for code in &unused_codes {
-                        let _ = write!(&mut codes, ", '{code}'", code = code.name());
+                        let _ = write!(&mut codes, ", '{code}'");
                     }
 
-                    if let Some(diag) = context.report_unchecked(
-                        unused_lint,
+                    let diag = context.report_lint_skip_suppression(
+                        lint,
                         TextRange::new(suppression.range.start(), current.range.end()),
-                    ) {
-                        let mut diag = diag.into_diagnostic(format_args!(
-                            "Unused `{kind}` directive: {codes}",
-                            kind = suppression.kind
-                        ));
+                    );
+                    let mut diag = diag.into_diagnostic(format_args!(
+                        "Unused `{kind}` directive: {codes}",
+                        kind = suppression.kind
+                    ));
 
-                        diag.primary_annotation_mut()
-                            .unwrap()
-                            .push_tag(ruff_db::diagnostic::DiagnosticTag::Unnecessary);
+                    diag.primary_annotation_mut()
+                        .unwrap()
+                        .push_tag(ruff_db::diagnostic::DiagnosticTag::Unnecessary);
 
-                        // Delete everything up to the start of the next code.
-                        let trailing_len: TextSize = source[current.range.end().to_usize()..]
+                    // Delete everything up to the start of the next code.
+                    let trailing_len: TextSize = source[current.range.end().to_usize()..]
+                        .chars()
+                        .take_while(|c: &char| c.is_whitespace() || *c == ',')
+                        .map(TextLen::text_len)
+                        .sum();
+
+                    // If we delete the last codes before `]`, ensure we delete any trailing comma
+                    let leading_len: TextSize = if includes_last_code {
+                        source[..suppression.range.start().to_usize()]
                             .chars()
+                            .rev()
                             .take_while(|c: &char| c.is_whitespace() || *c == ',')
                             .map(TextLen::text_len)
-                            .sum();
+                            .sum()
+                    } else {
+                        TextSize::default()
+                    };
 
-                        // If we delete the last codes before `]`, ensure we delete any trailing comma
-                        let leading_len: TextSize = if includes_last_code {
-                            source[..suppression.range.start().to_usize()]
-                                .chars()
-                                .rev()
-                                .take_while(|c: &char| c.is_whitespace() || *c == ',')
-                                .map(TextLen::text_len)
-                                .sum()
-                        } else {
-                            TextSize::default()
-                        };
+                    let fix_range = TextRange::new(
+                        suppression.range.start() - leading_len,
+                        current.range.end() + trailing_len,
+                    );
+                    diag.set_fix(Fix::safe_edit(Edit::range_deletion(fix_range)));
 
-                        let fix_range = TextRange::new(
-                            suppression.range.start() - leading_len,
-                            current.range.end() + trailing_len,
-                        );
-                        diag.set_fix(Fix::safe_edit(Edit::range_deletion(fix_range)));
-
-                        if unused_codes.is_empty() {
-                            diag.help("Remove the unused suppression code");
-                        } else {
-                            diag.help("Remove the unused suppression codes");
-                        }
+                    if unused_codes.is_empty() {
+                        diag.help("Remove the unused suppression code");
+                    } else {
+                        diag.help("Remove the unused suppression codes");
                     }
 
                     continue;
                 }
 
                 // All codes are unused
-                let Some(diag) = context.report_unchecked(unused_lint, suppression.comment_range)
-                else {
-                    continue;
-                };
-
-                diag.into_diagnostic(format_args!(
-                    "Unused `{kind}` directive",
-                    kind = suppression.kind
-                ))
+                context
+                    .report_lint_skip_suppression(lint, suppression.comment_range)
+                    .into_diagnostic(format_args!(
+                        "Unused `{kind}` directive",
+                        kind = suppression.kind
+                    ))
             }
-            SuppressionTarget::Empty => {
-                let Some(diag) = context.report_unchecked(unused_lint, suppression.range) else {
-                    continue;
-                };
-                diag.into_diagnostic(format_args!(
+            SuppressionTarget::Empty => context
+                .report_lint_skip_suppression(lint, suppression.range)
+                .into_diagnostic(format_args!(
                     "Unused `{kind}` without a code",
                     kind = suppression.kind
-                ))
-            }
+                )),
         };
 
         diag.primary_annotation_mut()
             .unwrap()
             .push_tag(ruff_db::diagnostic::DiagnosticTag::Unnecessary);
-        diag.set_fix(remove_comment_fix(suppression, &source));
+        diag.set_fix(remove_comment_fix(
+            suppression,
+            &source,
+            parsed.tokens(lints.db),
+        ));
         diag.help("Remove the unused suppression comment");
     }
 }
 
-fn remove_comment_fix(suppression: &Suppression, source: &str) -> Fix {
+fn remove_comment_fix(suppression: &Suppression, source: &str, tokens: &Tokens) -> Fix {
     let comment_end = suppression.comment_range.end();
     let comment_start = suppression.comment_range.start();
     let after_comment = &source[comment_end.to_usize()..];
@@ -226,7 +234,25 @@ fn remove_comment_fix(suppression: &Suppression, source: &str) -> Fix {
     }
 
     if indentation_at_offset(comment_start, source).is_some() {
-        return Fix::safe_edit(Edit::range_deletion(source.full_line_range(comment_start)));
+        let line = source.full_line_range(comment_start);
+        let previous_end = tokens
+            .before(comment_start)
+            .last()
+            .map_or_else(|| source.bom_start_offset(), Ranged::end);
+
+        // Deleting the whole comment line here would change the value of `x` to 3.
+        //
+        //     x = 1 \
+        //         # ty: ignore[invalid-assignment]
+        //     +2
+        //
+        // The lexer skips the backslash and its newline, so the token before the
+        // comment is `1`. Delete from the end of `1` and keep the newline before `+2`.
+        if previous_end < line.start() {
+            return Fix::safe_edit(Edit::deletion(previous_end, comment_end));
+        }
+
+        return Fix::safe_edit(Edit::range_deletion(line));
     }
 
     // Remove any leading whitespace before the comment

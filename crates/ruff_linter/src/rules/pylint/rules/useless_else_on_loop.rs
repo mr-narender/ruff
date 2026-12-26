@@ -3,9 +3,10 @@ use anyhow::Result;
 use ast::whitespace::indentation;
 use ruff_macros::{ViolationMetadata, derive_message_formats};
 use ruff_python_ast::identifier;
-use ruff_python_ast::{self as ast, ExceptHandler, MatchCase, Stmt};
+use ruff_python_ast::{self as ast, MatchCase, Stmt};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
+use ruff_python_trivia::CommentRanges;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -13,7 +14,7 @@ use crate::Locator;
 use crate::checkers::ast::Checker;
 use crate::codes::Category;
 use crate::fix::edits::adjust_indentation;
-use crate::{Edit, Fix, FixAvailability, Violation};
+use crate::{Applicability, Edit, Fix, FixAvailability, Violation};
 
 /// ## What it does
 /// Checks for `else` clauses on loops without a `break` statement.
@@ -45,10 +46,14 @@ use crate::{Edit, Fix, FixAvailability, Violation};
 /// print("All items printed")
 /// ```
 ///
+/// ## Fix safety
+/// This fix is marked unsafe if the `else` line has a trailing comment (e.g., `else:  # comment`),
+/// since the fix deletes the comment.
+///
 /// ## References
 /// - [Python documentation: `break` and `continue` Statements, and `else` Clauses on Loops](https://docs.python.org/3/tutorial/controlflow.html#break-and-continue-statements-and-else-clauses-on-loops)
 #[derive(ViolationMetadata)]
-#[violation_metadata(stable_since = "v0.0.156", category = Category::Suspicious)]
+#[violation_metadata(stable_since = "v0.0.156", category = Category::Complexity)]
 pub(crate) struct UselessElseOnLoop;
 
 impl Violation for UselessElseOnLoop {
@@ -83,6 +88,7 @@ pub(crate) fn useless_else_on_loop(checker: &Checker, stmt: &Stmt, body: &[Stmt]
             checker.locator(),
             checker.indexer(),
             checker.stylist(),
+            checker.comment_ranges(),
         )
     });
 }
@@ -114,11 +120,9 @@ fn loop_exits_early(body: &[Stmt]) -> bool {
             loop_exits_early(body)
                 || loop_exits_early(orelse)
                 || loop_exits_early(finalbody)
-                || handlers.iter().any(|handler| match handler {
-                    ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler {
-                        body, ..
-                    }) => loop_exits_early(body),
-                })
+                || handlers
+                    .iter()
+                    .any(|handler| loop_exits_early(&handler.body))
         }
         Stmt::For(ast::StmtFor { orelse, .. }) | Stmt::While(ast::StmtWhile { orelse, .. }) => {
             loop_exits_early(orelse)
@@ -136,6 +140,7 @@ fn remove_else(
     locator: &Locator,
     indexer: &Indexer,
     stylist: &Stylist,
+    comment_ranges: &CommentRanges,
 ) -> Result<Fix> {
     let Some(start) = orelse.first() else {
         return Err(anyhow::anyhow!("Empty `else` clause"));
@@ -169,11 +174,22 @@ fn remove_else(
             stylist,
         )?;
 
+        // The `else` line is replaced, so a trailing comment on it (e.g., `else:  # comment`) is
+        // deleted.
+        let applicability = if comment_ranges.intersects(locator.line_range(else_range.start())) {
+            Applicability::Unsafe
+        } else {
+            Applicability::Safe
+        };
+
         // Replace the content from the start of the `else` to the end of the loop.
-        Ok(Fix::safe_edit(Edit::replacement(
-            indented,
-            locator.line_start(else_range.start()),
-            locator.full_line_end(end.end()),
-        )))
+        Ok(Fix::applicable_edit(
+            Edit::replacement(
+                indented,
+                locator.line_start(else_range.start()),
+                locator.full_line_end(end.end()),
+            ),
+            applicability,
+        ))
     }
 }
