@@ -21,7 +21,7 @@ from collections.abc import (
     ValuesView,
 )
 from importlib.machinery import ModuleSpec
-from typing import Any, ClassVar, Literal, ParamSpec, TypeVar, final, overload
+from typing import Any, ClassVar, Literal, ParamSpec, TypeVar, final, overload, type_check_only
 from typing_extensions import Self, TypeAliasType, TypeVarTuple, deprecated, disjoint_base
 
 if sys.version_info >= (3, 14):
@@ -317,6 +317,9 @@ class MappingProxyType(Mapping[_KT_co, _VT_co]):  # type: ignore[type-var]  # py
     def __len__(self) -> int:
         """Return len(self)."""
 
+    def __contains__(self, key: object, /) -> bool:
+        """Return bool(key in self)."""
+
     def __eq__(self, value: object, /) -> bool: ...
     def copy(self) -> dict[_KT_co, _VT_co]:
         """D.copy() -> a shallow copy of D"""
@@ -421,11 +424,10 @@ class ModuleType:
 class CellType:
     """Create a new cell object.
 
-     contents
-       the contents of the cell. If not specified, the cell will be empty,
-       and
-    further attempts to access its cell_contents attribute will
-       raise a ValueError.
+    contents
+      the contents of the cell. If not specified, the cell will be empty,
+      and further attempts to access its cell_contents attribute will
+      raise a ValueError.
     """
 
     def __new__(cls, contents: object = ..., /) -> Self: ...
@@ -754,14 +756,22 @@ class FrameType:
     def f_lineno(self) -> int | MaybeNone:
         """Return the current line number in the frame."""
 
+    # In optimized scopes on Python 3.13+, this is a PEP 667 write-through proxy
+    # (public as `FrameLocalsProxyType` from 3.15); elsewhere it is usually a `dict`.
+    # Not reflected here: at class scope it is whatever the metaclass's `__prepare__`
+    # returned, and `eval()` and `exec()` accept any mapping, even a read-only one.
+    # See #14584.
     if sys.version_info >= (3, 15):
         @property
         def f_locals(self) -> FrameLocalsProxyType | dict[str, Any]:
             """Return the mapping used by the frame to look up local variables."""
+    elif sys.version_info >= (3, 13):
+        @property
+        def f_locals(self) -> _FrameLocalsProxy | dict[str, Any]:
+            """Return the mapping used by the frame to look up local variables."""
     else:
         @property
-        def f_locals(self) -> dict[str, Any]:
-            """Return the mapping used by the frame to look up local variables."""
+        def f_locals(self) -> dict[str, Any]: ...
 
     f_trace: Callable[[FrameType, str, Any], Any] | None
     """Return the trace function for this frame, or None if no trace function is set."""
@@ -803,6 +813,16 @@ if sys.version_info >= (3, 15):
 
         def __contains__(self, key: object, /) -> bool: ...
         def __reversed__(self) -> Iterator[str]: ...
+        def __or__(self, other: dict[str, Any] | FrameLocalsProxyType, /) -> dict[str, Any]:
+            """Return self|value."""
+
+        # Will raise a NameError if invoked via |=
+        def __ior__(self, other: dict[str, Any] | FrameLocalsProxyType, /) -> dict[str, Any]:  # noqa: Y034
+            """Return self|=value."""
+
+        def __ror__(self, other: dict[str, Any] | FrameLocalsProxyType, /) -> dict[str, Any]:
+            """Return value|self."""
+
         def copy(self) -> dict[str, Any]: ...
         def pop(self, key: str, default: Any = ..., /) -> Any: ...
         def setdefault(self, key: str, default: Any = ..., /) -> Any: ...
@@ -818,7 +838,29 @@ if sys.version_info >= (3, 15):
         """
 
         def resolve(self) -> Any:
-            """resolves the lazy import and returns the actual object"""
+            """Resolve the lazy import and return the imported object."""
+
+elif sys.version_info >= (3, 13):
+    # The PEP 667 proxy has no public name before 3.15.
+    @final
+    @type_check_only
+    class _FrameLocalsProxy(MutableMapping[str, Any]):
+        def __new__(cls, frame: FrameType, /) -> Self: ...
+        def __getitem__(self, key: str, /) -> Any: ...
+        def __setitem__(self, key: str, value: Any, /) -> None: ...
+        def __delitem__(self, key: str, /) -> None: ...
+        def __iter__(self) -> Iterator[str]: ...
+        def __len__(self) -> int: ...
+        def __contains__(self, key: object, /) -> bool: ...
+        def __reversed__(self) -> Iterator[str]: ...
+        def __or__(self, other: dict[str, Any] | _FrameLocalsProxy, /) -> dict[str, Any]: ...
+        # Will raise a NameError if invoked via |=
+        def __ior__(self, other: dict[str, Any] | _FrameLocalsProxy, /) -> dict[str, Any]: ...  # noqa: Y034
+        def __ror__(self, other: dict[str, Any] | _FrameLocalsProxy, /) -> dict[str, Any]: ...
+        def copy(self) -> dict[str, Any]: ...
+        def pop(self, key: str, default: Any = ..., /) -> Any: ...
+        def setdefault(self, key: str, default: Any = ..., /) -> Any: ...
+        def update(self, object: SupportsKeysAndGetItem[str, Any] | Iterable[tuple[str, Any]], /) -> None: ...  # type: ignore[override]
 
 @final
 class GetSetDescriptorType:

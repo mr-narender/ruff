@@ -114,7 +114,7 @@ def dumps(
     check_circular: bool = True,
     allow_nan: bool = True,
     cls: type[JSONEncoder] | None = None,
-    indent: None | int | str = None,
+    indent: int | str | None = None,
     separators: tuple[str, str] | None = None,
     default: Callable[[Any], Any] | None = None,
     sort_keys: bool = False,
@@ -133,7 +133,7 @@ def dumps(
 
     If ``check_circular`` is false, then the circular reference check
     for container types will be skipped and a circular reference will
-    result in an ``RecursionError`` (or worse).
+    result in a ``RecursionError`` (or worse).
 
     If ``allow_nan`` is false, then it will be a ``ValueError`` to
     serialize out of range ``float`` values (``nan``, ``inf``, ``-inf``) in
@@ -172,7 +172,7 @@ def dump(
     check_circular: bool = True,
     allow_nan: bool = True,
     cls: type[JSONEncoder] | None = None,
-    indent: None | int | str = None,
+    indent: int | str | None = None,
     separators: tuple[str, str] | None = None,
     default: Callable[[Any], Any] | None = None,
     sort_keys: bool = False,
@@ -192,7 +192,7 @@ def dump(
 
     If ``check_circular`` is false, then the circular reference check
     for container types will be skipped and a circular reference will
-    result in an ``RecursionError`` (or worse).
+    result in a ``RecursionError`` (or worse).
 
     If ``allow_nan`` is false, then it will be a ``ValueError`` to
     serialize out of range ``float`` values (``nan``, ``inf``, ``-inf``)

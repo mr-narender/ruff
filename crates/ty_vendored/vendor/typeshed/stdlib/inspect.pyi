@@ -438,7 +438,8 @@ def isbuiltin(object: object) -> TypeIs[BuiltinFunctionType]:
     Built-in functions and methods provide these attributes:
         __doc__         documentation string
         __name__        original name of this function or method
-        __self__        instance to which a method is bound, or None
+        __self__        instance to which a method is bound, or module object
+                        a function was defined in, or None
     """
 
 if sys.version_info >= (3, 11):
@@ -617,7 +618,7 @@ if sys.version_info >= (3, 14):
         globals: Mapping[str, Any] | None = None,
         locals: Mapping[str, Any] | None = None,
         eval_str: bool = False,
-        annotation_format: Format = Format.VALUE,  # noqa: Y011
+        annotation_format: Format = Format.VALUE,
     ) -> Signature:
         """Get a signature object for the passed callable."""
 
@@ -703,7 +704,7 @@ class Signature:
             globals: Mapping[str, Any] | None = None,
             locals: Mapping[str, Any] | None = None,
             eval_str: bool = False,
-            annotation_format: Format = Format.VALUE,  # noqa: Y011
+            annotation_format: Format = Format.VALUE,
         ) -> Self:
             """Constructs Signature for the given callable object."""
     else:
@@ -1017,7 +1018,7 @@ class FullArgSpec(NamedTuple):
     annotations: dict[str, Any]
 
 if sys.version_info >= (3, 15):
-    def getfullargspec(func: object, *, annotation_format: Format = Format.VALUE) -> FullArgSpec:  # noqa: Y011
+    def getfullargspec(func: object, *, annotation_format: Format = Format.VALUE) -> FullArgSpec:
         """Get the names and default values of a callable object's parameters.
 
         A FullArgSpec namedtuple is returned, which has the following attributes:

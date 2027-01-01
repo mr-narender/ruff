@@ -28,6 +28,7 @@ from _typeshed import (
     FileDescriptor,
     FileDescriptorLike,
     FileDescriptorOrPath,
+    FloatInt,
     GenericPath,
     OpenBinaryMode,
     OpenBinaryModeReading,
@@ -257,12 +258,15 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         "AT_STATX_DONT_SYNC",
         "AT_STATX_FORCE_SYNC",
         "AT_STATX_SYNC_AS_STAT",
+        "RWF_ATOMIC",
+        "RWF_DONTCACHE",
         "STATX_ATIME",
         "STATX_BASIC_STATS",
         "STATX_BLOCKS",
         "STATX_BTIME",
         "STATX_CTIME",
         "STATX_DIOALIGN",
+        "STATX_DIO_READ_ALIGN",
         "STATX_GID",
         "STATX_INO",
         "STATX_MNT_ID",
@@ -271,8 +275,10 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         "STATX_MTIME",
         "STATX_NLINK",
         "STATX_SIZE",
+        "STATX_SUBVOL",
         "STATX_TYPE",
         "STATX_UID",
+        "STATX_WRITE_ATOMIC",
         "statx",
         "statx_result",
     ]
@@ -726,12 +732,15 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
     AT_STATX_DONT_SYNC: Final[int]
     AT_STATX_FORCE_SYNC: Final[int]
     AT_STATX_SYNC_AS_STAT: Final[int]
+    RWF_ATOMIC: Final[int]
+    RWF_DONTCACHE: Final[int]
     STATX_ATIME: Final[int]
     STATX_BASIC_STATS: Final[int]
     STATX_BLOCKS: Final[int]
     STATX_BTIME: Final[int]
     STATX_CTIME: Final[int]
     STATX_DIOALIGN: Final[int]
+    STATX_DIO_READ_ALIGN: Final[int]
     STATX_GID: Final[int]
     STATX_INO: Final[int]
     STATX_MNT_ID: Final[int]
@@ -740,8 +749,10 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
     STATX_MTIME: Final[int]
     STATX_NLINK: Final[int]
     STATX_SIZE: Final[int]
+    STATX_SUBVOL: Final[int]
     STATX_TYPE: Final[int]
     STATX_UID: Final[int]
+    STATX_WRITE_ATOMIC: Final[int]
 
 if sys.platform != "win32":
     O_FSYNC: Final[int]
@@ -1186,7 +1197,7 @@ def getppid() -> int:
     """Return the parent's process id.
 
     If the parent process has already exited, Windows machines will still
-    return its id; others systems will return the id of the 'init' proces
+    return its id; other systems will return the id of the 'init' process
     (1).
     """
 
@@ -2198,65 +2209,165 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
     @final
     class statx_result:
         @property
-        def stx_mask(self) -> int: ...
+        def stx_mask(self) -> int:
+            """member validity mask"""
+
         @property
-        def stx_blksize(self) -> int: ...
+        def stx_blksize(self) -> int:
+            """blocksize for filesystem I/O"""
+
         @property
-        def stx_attributes(self) -> int: ...
+        def stx_attributes(self) -> int:
+            """Linux inode attribute bits"""
+
         @property
-        def stx_attributes_mask(self) -> int: ...
+        def stx_attributes_mask(self) -> int:
+            """Mask of supported bits in stx_attributes"""
+
         @property
-        def stx_rdev_major(self) -> int: ...
+        def stx_rdev_major(self) -> int:
+            """represented device major number"""
+
         @property
-        def stx_rdev_minor(self) -> int: ...
+        def stx_rdev_minor(self) -> int:
+            """represented device minor number"""
+
         @property
-        def stx_rdev(self) -> int: ...
+        def stx_rdev(self) -> int:
+            """device type (if inode device)"""
+
         @property
-        def stx_dev_major(self) -> int: ...
+        def stx_dev_major(self) -> int:
+            """containing device major number"""
+
         @property
-        def stx_dev_minor(self) -> int: ...
+        def stx_dev_minor(self) -> int:
+            """containing device minor number"""
+
         @property
-        def stx_dev(self) -> int: ...
+        def stx_dev(self) -> int:
+            """device"""
+
         @property
-        def stx_mode(self) -> int | None: ...
+        def stx_mode(self) -> int | None:
+            """protection bits"""
+
         @property
-        def stx_nlink(self) -> int | None: ...
+        def stx_nlink(self) -> int | None:
+            """number of hard links"""
+
         @property
-        def stx_uid(self) -> int | None: ...
+        def stx_uid(self) -> int | None:
+            """user ID of owner"""
+
         @property
-        def stx_gid(self) -> int | None: ...
+        def stx_gid(self) -> int | None:
+            """group ID of owner"""
+
         @property
-        def stx_ino(self) -> int | None: ...
+        def stx_ino(self) -> int | None:
+            """inode"""
+
         @property
-        def stx_size(self) -> int | None: ...
+        def stx_size(self) -> int | None:
+            """total size, in bytes"""
+
         @property
-        def stx_blocks(self) -> int | None: ...
+        def stx_blocks(self) -> int | None:
+            """number of blocks allocated"""
+
         @property
-        def stx_atime(self) -> float | None: ...
+        def stx_atime(self) -> float | None:
+            """time of last access"""
+
         @property
-        def stx_atime_ns(self) -> int | None: ...
+        def stx_atime_ns(self) -> int | None:
+            """time of last access in nanoseconds"""
+
         @property
-        def stx_btime(self) -> float | None: ...
+        def stx_btime(self) -> float | None:
+            """time of creation"""
+
         @property
-        def stx_btime_ns(self) -> int | None: ...
+        def stx_btime_ns(self) -> int | None:
+            """time of creation in nanoseconds"""
+
         @property
-        def stx_ctime(self) -> float | None: ...
+        def stx_ctime(self) -> float | None:
+            """time of last change"""
+
         @property
-        def stx_ctime_ns(self) -> int | None: ...
+        def stx_ctime_ns(self) -> int | None:
+            """time of last change in nanoseconds"""
+
         @property
-        def stx_mtime(self) -> float | None: ...
+        def stx_mtime(self) -> float | None:
+            """time of last modification"""
+
         @property
-        def stx_mtime_ns(self) -> int | None: ...
+        def stx_mtime_ns(self) -> int | None:
+            """time of last modification in nanoseconds"""
+
         @property
-        def stx_mnt_id(self) -> int | None: ...
+        def stx_mnt_id(self) -> int | None:
+            """mount ID"""
+
         @property
-        def stx_dio_mem_align(self) -> int | None: ...
+        def stx_dio_mem_align(self) -> int | None:
+            """direct I/O memory buffer alignment"""
+
         @property
-        def stx_dio_offset_align(self) -> int | None: ...
+        def stx_dio_offset_align(self) -> int | None:
+            """direct I/O file offset alignment"""
+
+        @property
+        def stx_subvol(self) -> int | None:
+            """subvolume ID"""
+
+        @property
+        def stx_atomic_write_unit_min(self) -> int | None:
+            """minimum size for direct I/O with torn-write protection"""
+
+        @property
+        def stx_atomic_write_unit_max(self) -> int | None:
+            """maximum size for direct I/O with torn-write protection"""
+
+        @property
+        def stx_atomic_write_segments_max(self) -> int | None:
+            """maximum iovecs for direct I/O with torn-write protection"""
+
+        @property
+        def stx_dio_read_offset_align(self) -> int | None:
+            """direct I/O file offset alignment for reads"""
+
+        @property
+        def stx_atomic_write_unit_max_opt(self) -> int | None:
+            """maximum optimized size for direct I/O with torn-write protection"""
 
     def statx(
         path: FileDescriptorOrPath, mask: int, *, flags: int = 0, dir_fd: int | None = None, follow_symlinks: bool = True
-    ) -> statx_result: ...
+    ) -> statx_result:
+        """Perform a statx system call on the given path.
+
+          path
+            Path to be examined; can be string, bytes, a path-like object or
+            open-file-descriptor int.
+          mask
+            A bitmask of STATX_* constants defining the requested information.
+          flags
+            A bitmask of AT_NO_AUTOMOUNT and/or AT_STATX_* flags.
+          dir_fd
+            If not None, it should be a file descriptor open to a directory,
+            and path should be a relative string; path will then be relative to
+            that directory.
+          follow_symlinks
+            If False, and the last element of the path is a symbolic link,
+            statx will examine the symbolic link itself instead of the file
+            the link points to.
+
+        It's an error to use dir_fd or follow_symlinks when specifying path as
+          an open file descriptor.
+        """
 
 def symlink(src: StrOrBytesPath, dst: StrOrBytesPath, target_is_directory: bool = False, *, dir_fd: int | None = None) -> None:
     """Create a symbolic link pointing to src named dst.
@@ -2297,7 +2408,7 @@ def unlink(path: StrOrBytesPath, *, dir_fd: int | None = None) -> None:
 
 def utime(
     path: FileDescriptorOrPath,
-    times: tuple[int, int] | tuple[float, float] | None = None,
+    times: tuple[int, int] | tuple[FloatInt, FloatInt] | None = None,
     *,
     ns: tuple[int, int] = ...,
     dir_fd: int | None = None,
@@ -2715,7 +2826,6 @@ else:
           Dictionary of strings mapping to strings.
         """
 
-@deprecated("Soft deprecated. Use the subprocess module instead.")
 def system(command: StrOrBytesPath) -> int:
     """Execute the command in a subshell."""
 
@@ -3559,7 +3669,7 @@ if sys.version_info >= (3, 13) and sys.platform == "linux":
         """
 
     def timerfd_settime(
-        fd: FileDescriptor, /, *, flags: int = 0, initial: float = 0.0, interval: float = 0.0
+        fd: FileDescriptor, /, *, flags: int = 0, initial: FloatInt = 0.0, interval: FloatInt = 0.0
     ) -> tuple[float, float]:
         """Alter a timer file descriptor's internal timer in seconds.
 
@@ -3581,20 +3691,20 @@ if sys.version_info >= (3, 13) and sys.platform == "linux":
         flags
           0 or a bit mask of TFD_TIMER_ABSTIME or TFD_TIMER_CANCEL_ON_SET.
         initial
-          initial expiration timing in seconds.
+          initial expiration timing in nanoseconds.
         interval
-          interval for the timer in seconds.
+          interval for the timer in nanoseconds.
         """
 
     def timerfd_gettime(fd: FileDescriptor, /) -> tuple[float, float]:
-        """Return a tuple of a timer file descriptor's (interval, next expiration) in float seconds.
+        """Return a tuple of a timer file descriptor's (next expiration, interval) in float seconds.
 
         fd
           A timer file descriptor.
         """
 
     def timerfd_gettime_ns(fd: FileDescriptor, /) -> tuple[int, int]:
-        """Return a tuple of a timer file descriptor's (interval, next expiration) in nanoseconds.
+        """Return a tuple of a timer file descriptor's (next expiration, interval) in nanoseconds.
 
         fd
           A timer file descriptor.

@@ -9,6 +9,7 @@ from _asyncio import (
     _register_task as _register_task,
     _unregister_task as _unregister_task,
 )
+from _typeshed import FloatInt
 from collections.abc import AsyncIterator, Awaitable, Coroutine, Generator, Iterable, Iterator
 from typing import Any, Final, Literal, Protocol, TypeAlias, TypeVar, overload, type_check_only
 
@@ -69,6 +70,8 @@ else:
 
 _T = TypeVar("_T")
 _T_co = TypeVar("_T_co", covariant=True)
+_T_sync_co = TypeVar("_T_sync_co", covariant=True)
+_T_async_co = TypeVar("_T_async_co", covariant=True)
 _T1 = TypeVar("_T1")
 _T2 = TypeVar("_T2")
 _T3 = TypeVar("_T3")
@@ -89,9 +92,12 @@ ALL_COMPLETED: Final = concurrent.futures.ALL_COMPLETED
 
 if sys.version_info >= (3, 13):
     @type_check_only
-    class _SyncAndAsyncIterator(Iterator[Coroutine[Any, Any, _T]], AsyncIterator[Future[_T]], Protocol[_T]): ...
+    class _SyncAndAsyncIterator(Iterator[_T_sync_co], AsyncIterator[_T_async_co], Protocol[_T_sync_co, _T_async_co]): ...
 
-    def as_completed(fs: Iterable[_FutureLike[_T]], *, timeout: float | None = None) -> _SyncAndAsyncIterator[_T]:
+    @overload
+    def as_completed(
+        fs: Iterable[Task[_T]], *, timeout: FloatInt | None = None
+    ) -> _SyncAndAsyncIterator[Coroutine[Any, Any, _T], Task[_T]]:
         """Create an iterator of awaitables or their results in completion order.
 
         Run the supplied awaitables concurrently. The returned object can be
@@ -139,9 +145,13 @@ if sys.version_info >= (3, 13):
         are done.  This is raised by the async for loop during asynchronous
         iteration or by the coroutines yielded during plain iteration.
         """
+    @overload
+    def as_completed(
+        fs: Iterable[_FutureLike[_T]], *, timeout: FloatInt | None = None
+    ) -> _SyncAndAsyncIterator[Coroutine[Any, Any, _T], Future[_T]]: ...
 
 else:
-    def as_completed(fs: Iterable[_FutureLike[_T]], *, timeout: float | None = None) -> Iterator[Future[_T]]:
+    def as_completed(fs: Iterable[_FutureLike[_T]], *, timeout: FloatInt | None = None) -> Iterator[Future[_T]]:
         """Return an iterator whose values are coroutines.
 
         When waiting for the yielded coroutines you'll get the results (or
@@ -356,12 +366,12 @@ def shield(arg: _FutureLike[_T]) -> Future[_T]:
     """
 
 @overload
-async def sleep(delay: float) -> None:
+async def sleep(delay: FloatInt) -> None:
     """Coroutine that completes after a given time (in seconds)."""
 @overload
-async def sleep(delay: float, result: _T) -> _T: ...
+async def sleep(delay: FloatInt, result: _T) -> _T: ...
 
-async def wait_for(fut: _FutureLike[_T], timeout: float | None) -> _T:
+async def wait_for(fut: _FutureLike[_T], timeout: FloatInt | None) -> _T:
     """Wait for the single Future or coroutine to complete, with timeout.
 
     Returns result of the Future or coroutine.  When a timeout occurs,
@@ -378,7 +388,7 @@ async def wait_for(fut: _FutureLike[_T], timeout: float | None) -> _T:
 
 if sys.version_info >= (3, 11):
     async def wait(
-        fs: Iterable[_FT], *, timeout: float | None = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[_FT], *, timeout: FloatInt | None = None, return_when: str = "ALL_COMPLETED"
     ) -> tuple[set[_FT], set[_FT]]:
         """Wait for the Futures or Tasks given by fs to complete.
 
@@ -397,7 +407,7 @@ if sys.version_info >= (3, 11):
 else:
     @overload
     async def wait(  # type: ignore[overload-overlap]
-        fs: Iterable[_FT], *, timeout: float | None = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[_FT], *, timeout: FloatInt | None = None, return_when: str = "ALL_COMPLETED"
     ) -> tuple[set[_FT], set[_FT]]:
         """Wait for the Futures and coroutines given by fs to complete.
 
@@ -416,7 +426,7 @@ else:
         """
     @overload
     async def wait(
-        fs: Iterable[Awaitable[_T]], *, timeout: float | None = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[Awaitable[_T]], *, timeout: FloatInt | None = None, return_when: str = "ALL_COMPLETED"
     ) -> tuple[set[Task[_T]], set[Task[_T]]]: ...
 
 if sys.version_info >= (3, 12):

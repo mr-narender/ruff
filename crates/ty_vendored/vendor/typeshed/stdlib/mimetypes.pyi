@@ -24,7 +24,7 @@ read_mime_types(file) -- parse one file, return a dictionary or None
 """
 
 import sys
-from _typeshed import StrPath
+from _typeshed import StrOrBytesPath, StrPath
 from collections.abc import Iterable
 from typing import IO
 
@@ -109,7 +109,7 @@ def add_type(type: str, ext: str, strict: bool = True) -> None:
     """
 
 if sys.version_info >= (3, 13):
-    def guess_file_type(path: StrPath, *, strict: bool = True) -> tuple[str | None, str | None]:
+    def guess_file_type(path: StrOrBytesPath, *, strict: bool = True) -> tuple[str | None, str | None]:
         """Guess the type of a file based on its path.
 
         Similar to guess_type(), but takes file path instead of URL.
@@ -133,7 +133,7 @@ class MimeTypes:
     suffix_map: dict[str, str]
     encodings_map: dict[str, str]
     types_map: tuple[dict[str, str], dict[str, str]]
-    types_map_inv: tuple[dict[str, str], dict[str, str]]
+    types_map_inv: tuple[dict[str, list[str]], dict[str, list[str]]]
     def __init__(self, filenames: Iterable[StrPath] = (), strict: bool = True) -> None: ...
     def add_type(self, type: str, ext: str, strict: bool = True) -> None:
         """Add a mapping between a type and an extension.
@@ -224,7 +224,7 @@ class MimeTypes:
         """
 
     if sys.version_info >= (3, 13):
-        def guess_file_type(self, path: StrPath, *, strict: bool = True) -> tuple[str | None, str | None]:
+        def guess_file_type(self, path: StrOrBytesPath, *, strict: bool = True) -> tuple[str | None, str | None]:
             """Guess the type of a file based on its path.
 
             Similar to guess_type(), but takes file path instead of URL.
