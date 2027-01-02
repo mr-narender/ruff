@@ -8,7 +8,7 @@ from _asyncio import (
     get_event_loop as get_event_loop,
     get_running_loop as get_running_loop,
 )
-from _typeshed import FileDescriptorLike, ReadableBuffer, StrPath, Unused, WriteableBuffer
+from _typeshed import FileDescriptorLike, FloatInt, ReadableBuffer, StrPath, Unused, WriteableBuffer
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable, Sequence
 from concurrent.futures import Executor
@@ -68,7 +68,7 @@ _ProtocolT = TypeVar("_ProtocolT", bound=BaseProtocol)
 _Context: TypeAlias = dict[str, Any]
 _ExceptionHandler: TypeAlias = Callable[[AbstractEventLoop, _Context], object]
 _ProtocolFactory: TypeAlias = Callable[[], BaseProtocol]
-_SSLContext: TypeAlias = bool | None | ssl.SSLContext
+_SSLContext: TypeAlias = bool | ssl.SSLContext | None
 
 @type_check_only
 class _TaskFactory(Protocol):
@@ -95,7 +95,7 @@ class TimerHandle(Handle):
     __slots__ = ["_scheduled", "_when"]
     def __init__(
         self,
-        when: float,
+        when: FloatInt,
         callback: Callable[..., object],
         args: Sequence[Any],
         loop: AbstractEventLoop,
@@ -163,7 +163,7 @@ class AbstractServer:
 class AbstractEventLoop:
     """Abstract event loop."""
 
-    slow_callback_duration: float
+    slow_callback_duration: FloatInt
     @abstractmethod
     def run_forever(self) -> None:
         """Run the event loop until stop() is called."""
@@ -214,11 +214,11 @@ class AbstractEventLoop:
     ) -> Handle: ...
     @abstractmethod
     def call_later(
-        self, delay: float, callback: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts], context: Context | None = None
+        self, delay: FloatInt, callback: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts], context: Context | None = None
     ) -> TimerHandle: ...
     @abstractmethod
     def call_at(
-        self, when: float, callback: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts], context: Context | None = None
+        self, when: FloatInt, callback: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts], context: Context | None = None
     ) -> TimerHandle: ...
     @abstractmethod
     def time(self) -> float: ...
@@ -291,9 +291,9 @@ class AbstractEventLoop:
             sock: None = None,
             local_addr: tuple[str, int] | None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
-            happy_eyeballs_delay: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
+            happy_eyeballs_delay: FloatInt | None = None,
             interleave: int | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
         @overload
@@ -311,9 +311,9 @@ class AbstractEventLoop:
             sock: socket,
             local_addr: None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
-            happy_eyeballs_delay: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
+            happy_eyeballs_delay: FloatInt | None = None,
             interleave: int | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
     else:
@@ -332,8 +332,8 @@ class AbstractEventLoop:
             sock: None = None,
             local_addr: tuple[str, int] | None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            happy_eyeballs_delay: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            happy_eyeballs_delay: FloatInt | None = None,
             interleave: int | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
         @overload
@@ -351,8 +351,8 @@ class AbstractEventLoop:
             sock: socket,
             local_addr: None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            happy_eyeballs_delay: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            happy_eyeballs_delay: FloatInt | None = None,
             interleave: int | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
 
@@ -374,8 +374,8 @@ class AbstractEventLoop:
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
             keep_alive: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server:
             """A coroutine which creates a TCP server bound to host and port.
@@ -446,8 +446,8 @@ class AbstractEventLoop:
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
             keep_alive: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -466,8 +466,8 @@ class AbstractEventLoop:
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
             keep_alive: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -486,8 +486,8 @@ class AbstractEventLoop:
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
             keep_alive: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
     elif sys.version_info >= (3, 11):
@@ -506,8 +506,8 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server:
             """A coroutine which creates a TCP server bound to host and port.
@@ -573,8 +573,8 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -592,8 +592,8 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -611,8 +611,8 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
     else:
@@ -631,7 +631,7 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server:
             """A coroutine which creates a TCP server bound to host and port.
@@ -693,7 +693,7 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -711,7 +711,7 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
         @overload
@@ -729,7 +729,7 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             reuse_address: bool | None = None,
             reuse_port: bool | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server: ...
 
@@ -743,8 +743,8 @@ class AbstractEventLoop:
             *,
             server_side: bool = False,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
         ) -> Transport | None:
             """Upgrade a transport to TLS.
 
@@ -761,7 +761,7 @@ class AbstractEventLoop:
             *,
             server_side: bool = False,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
         ) -> Transport | None:
             """Upgrade a transport to TLS.
 
@@ -778,8 +778,8 @@ class AbstractEventLoop:
             sock: socket | None = None,
             backlog: int = 100,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
             cleanup_socket: bool = True,
         ) -> Server:
@@ -822,8 +822,8 @@ class AbstractEventLoop:
             sock: socket | None = None,
             backlog: int = 100,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server:
             """A coroutine which creates a UNIX Domain Socket server.
@@ -864,7 +864,7 @@ class AbstractEventLoop:
             sock: socket | None = None,
             backlog: int = 100,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
             start_serving: bool = True,
         ) -> Server:
             """A coroutine which creates a UNIX Domain Socket server.
@@ -900,8 +900,8 @@ class AbstractEventLoop:
             sock: socket,
             *,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
         ) -> tuple[Transport, _ProtocolT]:
             """Handle an accepted connection.
 
@@ -919,7 +919,7 @@ class AbstractEventLoop:
             sock: socket,
             *,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
         ) -> tuple[Transport, _ProtocolT]:
             """Handle an accepted connection.
 
@@ -939,8 +939,8 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             sock: socket | None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
-            ssl_shutdown_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
+            ssl_shutdown_timeout: FloatInt | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
     else:
         async def create_unix_connection(
@@ -951,7 +951,7 @@ class AbstractEventLoop:
             ssl: _SSLContext = None,
             sock: socket | None = None,
             server_hostname: str | None = None,
-            ssl_handshake_timeout: float | None = None,
+            ssl_handshake_timeout: FloatInt | None = None,
         ) -> tuple[Transport, _ProtocolT]: ...
 
     @abstractmethod
@@ -1143,23 +1143,43 @@ if sys.version_info >= (3, 14):
             """
 
 else:
-    @type_check_only
-    class _AbstractEventLoopPolicy:
+    class AbstractEventLoopPolicy:
+        """Abstract policy for accessing the event loop."""
+
         @abstractmethod
-        def get_event_loop(self) -> AbstractEventLoop: ...
+        def get_event_loop(self) -> AbstractEventLoop:
+            """Get the event loop for the current context.
+
+            Returns an event loop object implementing the AbstractEventLoop interface,
+            or raises an exception in case no event loop has been set for the
+            current context and the current policy does not specify to create one.
+
+            It should never return None.
+            """
+
         @abstractmethod
-        def set_event_loop(self, loop: AbstractEventLoop | None) -> None: ...
+        def set_event_loop(self, loop: AbstractEventLoop | None) -> None:
+            """Set the event loop for the current context to loop."""
+
         @abstractmethod
-        def new_event_loop(self) -> AbstractEventLoop: ...
+        def new_event_loop(self) -> AbstractEventLoop:
+            """Create and return a new event loop object according to this
+            policy's rules. If there's need to set this loop as the event loop for
+            the current context, set_event_loop must be called explicitly.
+            """
+
         # Child processes handling (Unix only).
         @abstractmethod
         @deprecated("Deprecated; removed in Python 3.14.")
-        def get_child_watcher(self) -> AbstractChildWatcher: ...
+        def get_child_watcher(self) -> AbstractChildWatcher:
+            """Get the watcher for child processes."""
+
         @abstractmethod
         @deprecated("Deprecated; removed in Python 3.14.")
-        def set_child_watcher(self, watcher: AbstractChildWatcher) -> None: ...
+        def set_child_watcher(self, watcher: AbstractChildWatcher) -> None:
+            """Set the watcher for child processes."""
 
-    AbstractEventLoopPolicy = _AbstractEventLoopPolicy
+    _AbstractEventLoopPolicy = AbstractEventLoopPolicy
 
 if sys.version_info >= (3, 14):
     class _BaseDefaultEventLoopPolicy(_AbstractEventLoopPolicy, metaclass=ABCMeta):

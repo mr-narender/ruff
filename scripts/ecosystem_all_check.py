@@ -2,24 +2,10 @@
 # requires-python = ">=3.12"
 # dependencies = ["tqdm"]
 #
-# [tool.ty.rules]
-# truthiness-test-of-none-union = "warn"
-# blanket-ignore-comment = "warn"
-# missing-type-argument = "warn"
-# possibly-unresolved-reference = "warn"
-# unsound-return-statement = "warn"
-# unsound-yield = "warn"
-# unsupported-dynamic-base = "warn"
-# division-by-zero = "warn"
-# dynamic-function-decorator-return = "warn"
-# unsound-assignment = "warn"
-# redundant-condition-strict = "warn"
-# disjoint-cast = "warn"
-# missing-direct-dependency = "warn"
-#
 # [tool.uv]
 # no-build = true
 # exclude-newer = "P7D"
+# require-build-hashes = true
 # ///
 
 """This is @konstin's scripts for checking an entire checkout of ~2.1k packages for
@@ -59,7 +45,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     repositories = []
-    for line in github_search_json.read_text().splitlines():
+    for line in github_search_json.read_text(encoding="utf-8").splitlines():
         item = json.loads(line)
         # Pick only the easier case for now.
         if item["path"] != "pyproject.toml":

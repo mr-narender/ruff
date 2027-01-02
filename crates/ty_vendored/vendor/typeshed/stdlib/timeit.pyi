@@ -19,6 +19,7 @@ Functions:
 
 import sys
 import time
+from _typeshed import FloatInt
 from collections.abc import Callable, Sequence
 from typing import IO, Any, TypeAlias
 
@@ -113,7 +114,7 @@ class Timer:
 
     if sys.version_info >= (3, 15):
         def autorange(
-            self, callback: Callable[[int, float], object] | None = None, target_time: float = 0.2
+            self, callback: Callable[[int, FloatInt], object] | None = None, target_time: FloatInt = 0.2
         ) -> tuple[int, float]:
             """Return the number of loops and time taken so that
             total time >= target_time (default is 0.2 seconds).
@@ -127,7 +128,7 @@ class Timer:
             """
 
     else:
-        def autorange(self, callback: Callable[[int, float], object] | None = None) -> tuple[int, float]:
+        def autorange(self, callback: Callable[[int, FloatInt], object] | None = None) -> tuple[int, float]:
             """Return the number of loops and time taken so that total time >= 0.2.
 
             Calls the timeit method with increasing numbers from the sequence
@@ -157,7 +158,7 @@ def repeat(
 ) -> list[float]:
     """Convenience function to create Timer object and call repeat method."""
 
-def main(args: Sequence[str] | None = None, *, _wrap_timer: Callable[[_Timer], _Timer] | None = None) -> None:
+def main(args: Sequence[str] | None = None, *, _wrap_timer: Callable[[_Timer], _Timer] | None = None) -> int | None:
     """Main program, used when run as a script.
 
     The optional 'args' argument specifies the command line to be parsed,

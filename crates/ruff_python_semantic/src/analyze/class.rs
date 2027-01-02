@@ -8,23 +8,23 @@ use ruff_python_ast as ast;
 use ruff_python_ast::helpers::map_subscript;
 use ruff_python_ast::name::QualifiedName;
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprName, ExprStarred, ExprSubscript, ExprTuple, Stmt, StmtFor, StmtIf,
-    StmtMatch, StmtTry, StmtWhile, StmtWith,
+    Expr, ExprName, ExprStarred, ExprSubscript, ExprTuple, Stmt, StmtFor, StmtIf, StmtMatch,
+    StmtTry, StmtWhile, StmtWith,
 };
 
 /// Return `true` if any base class matches a [`QualifiedName`] predicate.
 pub fn any_qualified_base_class<F>(
     class_def: &ast::StmtClassDef,
     semantic: &SemanticModel,
-    func: F,
+    mut func: F,
 ) -> bool
 where
-    F: Fn(QualifiedName) -> bool,
+    F: FnMut(QualifiedName) -> bool,
 {
     any_base_class(class_def, semantic, |expr| {
         semantic
             .resolve_qualified_name(map_subscript(expr))
-            .is_some_and(&func)
+            .is_some_and(&mut func)
     })
 }
 
@@ -232,7 +232,7 @@ where
                     if any_stmt_in_body(body, func, ClassMemberBoundness::PossiblyUnbound)
                         || any_stmt_in_body(orelse, func, ClassMemberBoundness::PossiblyUnbound)
                         || any_stmt_in_body(finalbody, func, ClassMemberBoundness::PossiblyUnbound)
-                        || handlers.iter().any(|ExceptHandler::ExceptHandler(it)| {
+                        || handlers.iter().any(|it| {
                             any_stmt_in_body(&it.body, func, ClassMemberBoundness::PossiblyUnbound)
                         })
                     {
@@ -347,13 +347,17 @@ fn has_metaclass_new_signature(class_def: &ast::StmtClassDef, semantic: &Semanti
             continue;
         }
 
-        // Check that there is no variadic parameter
-        if parameters.vararg.is_some() {
+        // Check that there is no `*args` parameter.
+        if parameters.first_vararg().is_some() {
             continue;
         }
 
         // Check that the last parameter is keyword-variadic (**kwargs)
-        if parameters.kwarg.is_none() {
+        if !parameters
+            .items
+            .last()
+            .is_some_and(ast::Parameter::is_kwarg)
+        {
             continue;
         }
 

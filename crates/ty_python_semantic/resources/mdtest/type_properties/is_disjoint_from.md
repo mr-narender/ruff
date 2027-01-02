@@ -107,6 +107,56 @@ static_assert(not is_disjoint_from(Any, Any))
 static_assert(not is_disjoint_from(Any, ~Any))
 ```
 
+## Subclasses of `Any`
+
+Instances of a class that explicitly inherits from `Any` are assignable even to unrelated final
+classes and literal types. They can overlap those types without being subtypes of them.
+
+```pyi
+from typing import Any, Literal, final
+from ty_extensions import static_assert
+from ty_extensions._internal import is_assignable_to, is_disjoint_from, is_subtype_of
+
+class Proxy(Any): ...
+
+@final
+class Target: ...
+
+static_assert(is_assignable_to(Proxy, Target))
+static_assert(not is_subtype_of(Proxy, Target))
+static_assert(not is_disjoint_from(Proxy, Target))
+static_assert(not is_disjoint_from(Target, Proxy))
+static_assert(not is_disjoint_from(Proxy, Literal[1]))
+static_assert(not is_disjoint_from(Literal[1], Proxy))
+```
+
+An indirect subclass can also stand in for a type that is disjoint from another of its bases. We
+still know that every `IntProxy` is a `Proxy`:
+
+```pyi
+class IntProxy(int, Proxy): ...
+
+static_assert(is_disjoint_from(int, str))
+static_assert(is_assignable_to(IntProxy, str))
+static_assert(not is_disjoint_from(IntProxy, str))
+static_assert(is_disjoint_from(IntProxy, ~Proxy))
+```
+
+In contrast, an unresolved base or a base expression of type `Any` stands for an unknown class. It
+cannot be `Target` because `Target` is final:
+
+```pyi
+from missing import UnknownBase  # error: [import-not-found]
+
+base: Any
+
+class FromUnknown(UnknownBase): ...
+class FromDynamic(base): ...
+
+static_assert(is_disjoint_from(FromUnknown, Target))
+static_assert(is_disjoint_from(FromDynamic, Target))
+```
+
 ## "Disjoint base" builtin types
 
 Most other builtins can be subclassed and can even be used in multiple inheritance. However, builtin
@@ -1568,6 +1618,20 @@ def constrained[T: (str, bytes)]():
     static_assert(is_disjoint_from(list[list[T]], list[list[Never]]))
     static_assert(not is_disjoint_from(list[list[T]], list[list[str]]))
     static_assert(not is_disjoint_from(list[list[T]], list[list[bytes]]))
+```
+
+Two variables with disjoint upper bounds can both specialize to `Never`. A variable with a finite
+set of constraints must take one of its listed types.
+
+```py
+def upper_bounds[T: int, U: str]():
+    static_assert(not is_disjoint_from(list[T], list[U]))
+    static_assert(not is_disjoint_from(list[U], list[T]))
+    static_assert(is_disjoint_from(dict[T, int], dict[U, str]))
+
+def finite_choices[T: (str, bytes), U: int]():
+    static_assert(is_disjoint_from(list[T], list[U]))
+    static_assert(is_disjoint_from(list[U], list[T]))
 ```
 
 ### Gradual bounds in invariant arguments

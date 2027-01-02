@@ -1,5 +1,5 @@
 use ruff_python_ast::{self as ast, name::Name};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::diagnostic::format_enumeration;
 use crate::types::{
@@ -27,12 +27,12 @@ pub(crate) fn check_single_typevar_tuple_pep695(
         TypeParameterOwner::GenericClass(name) => ("Generic class", name),
         TypeParameterOwner::TypeAlias(name) => ("Type alias", name),
     };
-    let mut first_typevar_tuple: Option<&ast::TypeParamTypeVarTuple> = None;
+    let mut first_typevar_tuple: Option<&ast::TypeParam> = None;
 
-    for type_param in type_params {
-        let ast::TypeParam::TypeVarTuple(typevar_tuple) = type_param else {
+    for typevar_tuple in type_params {
+        if typevar_tuple.kind != ast::TypeParamKind::TypeVarTuple {
             continue;
-        };
+        }
 
         let Some(first_typevar_tuple) = first_typevar_tuple else {
             first_typevar_tuple = Some(typevar_tuple);
@@ -65,81 +65,75 @@ pub(crate) fn check_single_typevar_tuple_pep695(
     }
 }
 
-/// Check that no type parameter with a default follows a `TypeVarTuple` in a PEP 695
-/// type parameter list. This is prohibited by the typing spec because a `TypeVarTuple`
-/// consumes all remaining positional type arguments.
-///
-/// This check is used for both classes and type aliases with PEP 695 type parameters.
 pub(crate) fn check_no_default_after_typevar_tuple_pep695(
     context: &InferContext<'_, '_>,
     type_params: &ast::TypeParams,
 ) {
-    let mut typevar_tuple: Option<&ast::TypeParamTypeVarTuple> = None;
-    let mut params_with_defaults = vec![];
+    check_no_default_after_typevar_tuple(
+        context,
+        type_params.iter(),
+        |param| {
+            (param.kind == ast::TypeParamKind::TypeVarTuple)
+                .then_some((&param.name.id, param.range()))
+        },
+        |param| {
+            (param.kind == ast::TypeParamKind::TypeVar && param.default.is_some())
+                .then_some((&param.name.id, param.range()))
+        },
+    );
+}
 
-    for type_param in type_params {
-        if typevar_tuple.is_some() {
-            if type_param.default().is_some() {
-                params_with_defaults.push(type_param);
-            }
-        } else if let ast::TypeParam::TypeVarTuple(tvt) = type_param {
-            typevar_tuple = Some(tvt);
-        }
-    }
-
-    let Some(typevar_tuple) = typevar_tuple else {
+/// A defaulted `TypeVar` anywhere after a pack makes it ambiguous how many arguments
+/// belong to the pack. A `ParamSpec` can follow it because its argument list is distinct.
+pub(in crate::types::infer::builder) fn check_no_default_after_typevar_tuple<'a, P>(
+    context: &InferContext<'_, '_>,
+    mut parameters: impl Iterator<Item = P>,
+    as_pack: impl FnMut(P) -> Option<(&'a Name, TextRange)>,
+    as_defaulted_typevar: impl FnMut(P) -> Option<(&'a Name, TextRange)>,
+) {
+    let Some(lint) = context.enabled_lint(&INVALID_TYPE_VARIABLE_DEFAULT) else {
         return;
     };
 
-    if params_with_defaults.is_empty() {
+    let Some((pack_name, pack_range)) = parameters.find_map(as_pack) else {
         return;
-    }
-
-    let Some(builder) =
-        context.report_lint(&INVALID_TYPE_VARIABLE_DEFAULT, params_with_defaults[0])
-    else {
+    };
+    let defaults: Vec<_> = parameters.filter_map(as_defaulted_typevar).collect();
+    let Some((&(first_name, first_range), others)) = defaults.split_first() else {
+        return;
+    };
+    let Some(builder) = context.report_enabled_lint(lint, first_range) else {
         return;
     };
 
-    let mut diagnostic = builder
-        .into_diagnostic("Type parameters with defaults cannot follow a TypeVarTuple parameter");
+    let mut diagnostic =
+        builder.into_diagnostic("TypeVars with defaults cannot follow a TypeVarTuple");
+    diagnostic.set_primary_annotation_message(format_args!("`{first_name}` has a default"));
 
-    if let [single_param] = params_with_defaults.as_slice() {
-        let single_name = single_param.name();
-
+    if others.is_empty() {
         diagnostic.set_concise_message(format_args!(
-            "Type parameter `{single_name}` with a default follows TypeVarTuple `{}`",
-            typevar_tuple.name
+            "Type parameter `{first_name}` with a default follows TypeVarTuple `{pack_name}`"
         ));
-
-        diagnostic.set_primary_annotation_message(format_args!("`{single_name}` has a default"));
     } else {
-        let names = format_enumeration(params_with_defaults.iter().map(|p| p.name()));
-
+        let names = format_enumeration(defaults.iter().map(|(name, _)| name));
         diagnostic.set_concise_message(format_args!(
-            "Type parameters {names} with defaults follow TypeVarTuple `{}`",
-            typevar_tuple.name
+            "Type parameters {names} with defaults follow TypeVarTuple `{pack_name}`"
         ));
-
-        diagnostic.set_primary_annotation_message(format_args!(
-            "`{}` has a default",
-            params_with_defaults[0].name()
-        ));
-
-        for param in &params_with_defaults[1..] {
+        for (name, range) in others {
             diagnostic.annotate(
                 context
-                    .secondary(param.range())
-                    .message(format_args!("`{}` also has a default", param.name())),
+                    .secondary(*range)
+                    .message(format_args!("`{name}` also has a default")),
             );
         }
     }
 
     diagnostic.annotate(
         context
-            .secondary(typevar_tuple)
-            .message(format_args!("`{}` is a TypeVarTuple", typevar_tuple.name)),
+            .secondary(pack_range)
+            .message(format_args!("`{pack_name}` is a TypeVarTuple")),
     );
-
-    diagnostic.info("See https://typing.python.org/en/latest/spec/generics.html#defaults-following-typevartuple");
+    diagnostic.info(
+        "Using the default would let the TypeVarTuple consume an extra positional type argument",
+    );
 }

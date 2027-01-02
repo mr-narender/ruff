@@ -1,7 +1,8 @@
 """HTTP/1.1 client library
 
-<intro stuff goes here>
-<other stuff, too>
+This module implements the client side of the HTTP and HTTPS protocols.
+HTTPConnection and HTTPSConnection manage a single connection to a server;
+HTTPResponse wraps the reply.
 
 HTTPConnection goes through a number of "states", which define when a client
 may legally make another request or fetch the response for a particular
@@ -73,7 +74,7 @@ import io
 import ssl
 import sys
 import types
-from _typeshed import MaybeNone, ReadableBuffer, StrOrBytesPath, SupportsRead, SupportsReadline, WriteableBuffer
+from _typeshed import FloatInt, MaybeNone, ReadableBuffer, StrOrBytesPath, SupportsRead, SupportsReadline, WriteableBuffer
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from email._policybase import _MessageT
 from socket import socket
@@ -317,7 +318,7 @@ class HTTPConnection:
     debuglevel: int
     default_port: int  # undocumented
     response_class: type[HTTPResponse]  # undocumented
-    timeout: float | None
+    timeout: FloatInt | None
     host: str
     port: int
     sock: socket | MaybeNone  # can be `None` if `.connect()` was not called
@@ -326,7 +327,7 @@ class HTTPConnection:
             self,
             host: str,
             port: int | None = None,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             blocksize: int = 8192,
             *,
@@ -337,7 +338,7 @@ class HTTPConnection:
             self,
             host: str,
             port: int | None = None,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             blocksize: int = 8192,
         ) -> None: ...
@@ -446,7 +447,7 @@ class HTTPSConnection(HTTPConnection):
             host: str,
             port: int | None = None,
             *,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             context: ssl.SSLContext | None = None,
             blocksize: int = 8192,
@@ -458,7 +459,7 @@ class HTTPSConnection(HTTPConnection):
             host: str,
             port: int | None = None,
             *,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             context: ssl.SSLContext | None = None,
             blocksize: int = 8192,
@@ -471,7 +472,7 @@ class HTTPSConnection(HTTPConnection):
             port: int | None = None,
             key_file: None = None,
             cert_file: None = None,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             *,
             context: ssl.SSLContext | None = None,
@@ -489,7 +490,7 @@ class HTTPSConnection(HTTPConnection):
             port: int | None = None,
             key_file: StrOrBytesPath | None = None,
             cert_file: StrOrBytesPath | None = None,
-            timeout: float | None = ...,
+            timeout: FloatInt | None = ...,
             source_address: tuple[str, int] | None = None,
             *,
             context: ssl.SSLContext | None = None,
